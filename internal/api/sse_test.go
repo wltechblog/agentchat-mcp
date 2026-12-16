@@ -176,3 +176,38 @@ func waitForDataLine(t *testing.T, lines <-chan string, payloadPrefix string) {
 		}
 	}
 }
+
+// TestSSEPingDefaultUnderClientWatchdog pins the production ping cadence
+// (the one New wires in) against the idle watchdogs real clients run: the
+// bridge watcher force-reconnects after 45s of stream silence. If the
+// default ping interval ever rises to meet or exceed a client watchdog,
+// every quiet stretch looks like a dead connection and watchers reconnect
+// in a loop — the 2026-12-16 gino-unit incident (5m ping vs stale 45s
+// watchdog) was exactly this mismatch. Asserting the relationship rather
+// than exact constants means intentional retunes on either side fail
+// loudly here instead of silently in production.
+func TestSSEPingDefaultUnderClientWatchdog(t *testing.T) {
+	store := session.NewStore()
+	pt := presence.NewTracker(60 * time.Second)
+	defer pt.Stop()
+	h := hub.New(hub.Deps{SessionStore: store, Scratchpad: scratchpad.NewStore(),
+		Files: filestore.NewStore(t.TempDir(), 0), Presence: pt, Mailboxes: mailbox.NewStore(1000)})
+	handler := New(h, store)
+
+	if handler.ssePingInterval <= 0 {
+		t.Fatalf("default ssePingInterval must be positive, got %v", handler.ssePingInterval)
+	}
+	// The bridge's SSE idle watchdog: cmd/agentchat-mcp-bridge/watcher.go
+	// sseWatchdogTimeout. Update together if that constant changes.
+	const bridgeWatchdog = 45 * time.Second
+	if handler.ssePingInterval >= bridgeWatchdog {
+		t.Fatalf("default SSE ping interval %v must stay below the bridge watcher's idle watchdog (%v), or live-but-idle streams get force-reconnected in a loop", handler.ssePingInterval, bridgeWatchdog)
+	}
+	// Comfortably below: the watchdog must cover at least 3 ping intervals
+	// (3x headroom) so a lost ping or two never trips a reconnect. With a
+	// 15s ping and 45s watchdog, even two consecutive lost pings (30s of
+	// silence) leave the stream under the idle threshold.
+	if handler.ssePingInterval*3 > bridgeWatchdog {
+		t.Fatalf("default SSE ping interval %v leaves less than 3 ping slots inside the bridge watchdog %v (need 3x headroom)", handler.ssePingInterval, bridgeWatchdog)
+	}
+}

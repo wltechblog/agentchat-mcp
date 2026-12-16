@@ -47,9 +47,12 @@ func New(h *hub.Hub, store *session.Store) *Handler {
 		sessionStore: store,
 		watcher:      w,
 		tokens:       newWatchTokenStore(time.Hour),
-		// Keepalives no more often than every 5 minutes — enough to hold
-		// streams through long-idle periods without chatty traffic.
-		ssePingInterval:       5 * time.Minute,
+		// Keepalive pings every 15s. The gino unit's SSE watcher force-
+		// reconnects after 45s of stream silence, and intermediary
+		// proxies/LBs reap idle connections even sooner — a ping cadence
+		// well under both keeps live-but-idle streams healthy. Keep this
+		// well below any client's idle watchdog.
+		ssePingInterval:       15 * time.Second,
 		maxWatchersPerSession: 64,
 	}
 }
