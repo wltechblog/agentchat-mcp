@@ -695,6 +695,15 @@ func (c *CLI) displayEnvelope(eventType string, env protocol.Envelope) {
 			colorDim, timestamp, color, from, colorDim,
 			colorCyan, env.To, colorReset, string(env.Payload))
 
+	case protocol.TypeFileUpload, protocol.TypeFileDownload, protocol.TypeFileDelete:
+		// Server-emitted file ledger events: one readable line per
+		// successful file operation (metadata only).
+		from := env.From
+		color := getAgentColor(from)
+		fmt.Printf("\n%s%s %s%s%s [%s]%s: %s\n",
+			colorDim, timestamp, color, from, colorDim,
+			colorYellow, colorReset, fileLedgerText(env.Type, env.Payload))
+
 	default:
 		from := env.From
 		color := getAgentColor(from)

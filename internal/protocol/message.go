@@ -31,6 +31,15 @@ const (
 	TypeHistoryResult  = "history_result"
 
 	TypeFileShare = "file_share"
+
+	// File-ledger events: emitted by the server through the normal
+	// persist+notify path for every successful file upload, download, and
+	// delete, so session members see every file operation as a sequenced
+	// event. Metadata only — blob bytes always move over the file
+	// endpoints, never through events.
+	TypeFileUpload   = "file_upload"
+	TypeFileDownload = "file_download"
+	TypeFileDelete   = "file_delete"
 )
 
 type Envelope struct {
@@ -148,4 +157,20 @@ type FileSharePayload struct {
 	// truncated at a quantum boundary; the digest makes that detectable.
 	Sha256      string `json:"sha256,omitempty"`
 	Description string `json:"description,omitempty"`
+}
+
+// FileLedgerPayload is the payload of the file_upload / file_download /
+// file_delete ledger events. The server emits one after each successful
+// file operation so every session member has a sequenced audit trail.
+// Metadata only: blob bytes never ride through events.
+type FileLedgerPayload struct {
+	FileID      string `json:"file_id"`
+	FileName    string `json:"file_name"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+	// Sha256 is present when the store has it: always for uploads, and for
+	// downloads/deletes of files whose metadata carries the digest.
+	Sha256 string `json:"sha256,omitempty"`
+	// Agent is the actor who performed the operation.
+	Agent string `json:"agent"`
 }

@@ -507,6 +507,10 @@ func (h *Handler) uploadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("file uploaded", "session", sessionID, "file", f.Name, "file_id", f.ID, "size", f.Size, "agent", agentID)
+	// Session-visible ledger event: every successful upload is sequenced
+	// through the hub like a message (history replay, mailboxes, watch
+	// stream, transcripts). Failed uploads returned above and emit nothing.
+	h.hub.RecordFileUpload(sessionID, agentID, f)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"file_id":      f.ID,
 		"file_name":    f.Name,
@@ -533,6 +537,12 @@ func (h *Handler) downloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer fh.Close()
+	// Ledger event for the download — the previous total-blind spot, where
+	// a file could leave the server with no trace at all. Emitted before
+	// streaming the body so the sequenced event exists even if the client
+	// disconnects mid-transfer; failed opens (404s) returned above and emit
+	// nothing.
+	h.hub.RecordFileDownload(sessionID, getAgentID(r), f)
 	w.Header().Set("Content-Type", f.ContentType)
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+f.Name+"\"")
 	w.Header().Set("X-Content-SHA256", f.Sha256)
@@ -543,11 +553,17 @@ func (h *Handler) downloadFile(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) deleteFile(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("id")
 	fileID := r.PathValue("fileID")
+	// Snapshot the metadata before deleting: the store drops it as part of
+	// Delete, so afterwards the digest is unrecoverable and the ledger
+	// event would be missing sha256. On a failed (404) delete nothing is
+	// emitted and the snapshot is discarded.
+	f, _ := h.hub.GetFile(sessionID, fileID)
 	if !h.hub.DeleteFile(sessionID, fileID) {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
 	slog.Info("file deleted", "session", sessionID, "file_id", fileID)
+	h.hub.RecordFileDelete(sessionID, getAgentID(r), f)
 	w.WriteHeader(http.StatusNoContent)
 }
 

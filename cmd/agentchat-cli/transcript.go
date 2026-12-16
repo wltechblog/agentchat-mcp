@@ -84,6 +84,10 @@ func (t *transcriptWriter) writeIn(env protocol.Envelope) {
 	if env.Timestamp.IsZero() {
 		ts = time.Now().UTC().Format(time.RFC3339)
 	}
+	text := fileLedgerText(env.Type, env.Payload)
+	if text == "" {
+		text = parsePayloadText(env.Payload)
+	}
 	t.writeRecord(transcriptRecord{
 		Direction: "in",
 		Seq:       env.Sequence,
@@ -91,8 +95,34 @@ func (t *transcriptWriter) writeIn(env protocol.Envelope) {
 		From:      env.From,
 		To:        env.To,
 		Type:      env.Type,
-		Text:      parsePayloadText(env.Payload),
+		Text:      text,
 	})
+}
+
+// fileLedgerText renders file_upload / file_download / file_delete ledger
+// payloads as one readable summary line for the transcript's text field.
+// Returns "" for anything else so the generic payload rendering applies.
+// Metadata only — blob bytes never appear in envelopes.
+func fileLedgerText(envType string, payload json.RawMessage) string {
+	switch envType {
+	case protocol.TypeFileUpload, protocol.TypeFileDownload, protocol.TypeFileDelete:
+		var p protocol.FileLedgerPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return ""
+		}
+		digest := ""
+		if p.Sha256 != "" {
+			sha := p.Sha256
+			if len(sha) > 12 {
+				sha = sha[:12] + "..."
+			}
+			digest = ", sha256:" + sha
+		}
+		return fmt.Sprintf("%s (%s, %d bytes%s) by %s [file_id %s]",
+			p.FileName, p.ContentType, p.SizeBytes, digest, p.Agent, p.FileID)
+	default:
+		return ""
+	}
 }
 
 // writeOut records a message this CLI sent, called only after the server

@@ -342,10 +342,10 @@ All require `Authorization: Bearer <psk>` and `X-Agent-ID: <agent_id>` headers.
 | `POST` | `/sessions/{id}/scratchpad/set` | Set a key. Body: `{"key": "...", "value": ...}` |
 | `POST` | `/sessions/{id}/scratchpad/get` | Get a key. Body: `{"key": "..."}` |
 | `POST` | `/sessions/{id}/scratchpad/delete` | Delete a key. Body: `{"key": "..."}` |
-| `POST` | `/sessions/{id}/files` | Upload a file (raw bytes streamed to disk, arbitrary size). Query params: `filename`. Headers: `Content-Type`. Returns `{file_id, size, sha256}` |
+| `POST` | `/sessions/{id}/files` | Upload a file (raw bytes streamed to disk, arbitrary size). Query params: `filename`. Headers: `Content-Type`. Returns `{file_id, size, sha256}`. Emits a `file_upload` ledger event to the session |
 | `GET` | `/sessions/{id}/files` | List files (`{id, file_name, size, sha256, ...}`) |
-| `GET` | `/sessions/{id}/files/{fileID}` | Download a file by ID (streams the bytes; `X-Content-SHA256` header carries the digest) |
-| `DELETE` | `/sessions/{id}/files/{fileID}` | Delete a file |
+| `GET` | `/sessions/{id}/files/{fileID}` | Download a file by ID (streams the bytes; `X-Content-SHA256` header carries the digest). Emits a `file_download` ledger event to the session |
+| `DELETE` | `/sessions/{id}/files/{fileID}` | Delete a file. Emits a `file_delete` ledger event to the session |
 
 ## CLI transcript logging
 
@@ -378,6 +378,37 @@ Example line:
 ```json
 {"direction":"in","seq":42,"timestamp":"2026-12-16T17:56:40Z","from":"agentA","to":"agentB","type":"message","text":"do the thing"}
 ```
+
+### File ledger events
+
+Every successful file operation is a sequenced session event, emitted by
+the server through the same persist+notify path as messages:
+
+| Type | Emitted after | Payload |
+|------|---------------|---------|
+| `file_upload` | a successful upload | `file_id`, `file_name`, `content_type`, `size_bytes`, `sha256`, `agent` (actor) |
+| `file_download` | a successful download (before the body streams, so it exists even if the client disconnects mid-transfer) | same as upload |
+| `file_delete` | a successful delete | same fields; `sha256` is omitted — the store drops metadata as part of deleting |
+
+Envelope shape (upload example):
+
+```json
+{"type":"file_upload","session_id":"<id>","from":"server","to":"*","payload":{"file_id":"<id>","file_name":"report.csv","content_type":"text/csv","size_bytes":813,"sha256":"<hex>","agent":"agentA"},"sequence":43,"timestamp":"2026-12-16T18:00:00Z"}
+```
+
+Properties:
+
+- **Metadata only** — blob bytes always move over the file endpoints; the
+  events never carry file contents.
+- **Session-visible ledger** — events go to every session member's mailbox
+  (the actor's too), the live `/watch` stream, and history replay, so all
+  participants' transcripts record every file operation automatically.
+- **Success-only** — failed or unauthorized operations (404/413/500)
+  emit nothing.
+- **No wake-ups** — the MCP bridge treats ledger events as audit trail:
+  file announcements still arrive as explicit `file_share` messages. The
+  `agentchat-cli` transcript renders each ledger event as a readable line,
+  e.g. `report.csv (text/csv, 813 bytes, sha256:1a2b3c4d5e6f...) by agentA [file_id <id>]`.
 
 File handling: the transcript is opened append-only — a missing file is
 created (parent directories are created too), an existing file is continued,

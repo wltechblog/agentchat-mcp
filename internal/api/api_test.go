@@ -566,15 +566,34 @@ func TestFileShareViaMailbox(t *testing.T) {
 	defer resp.Body.Close()
 
 	msgs := drainMailbox(t, server.URL, sessionID, psk, "agent-2")
-	if len(msgs) != 1 {
-		t.Fatalf("expected 1 message, got %d", len(msgs))
+	// Since the file ledger (ac-file-ledger-002), a successful upload emits
+	// a session-wide file_upload event on top of the explicit peer file_share
+	// — both now land in agent-2's mailbox.
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 messages (file_upload ledger + file_share), got %d", len(msgs))
 	}
-	env := msgs[0]["envelope"].(map[string]any)
-	if env["type"] != "file_share" {
-		t.Fatalf("expected file_share, got %v", env["type"])
+	var shareEnv map[string]any
+	sawUpload := false
+	for _, m := range msgs {
+		env := m["envelope"].(map[string]any)
+		switch env["type"] {
+		case "file_share":
+			shareEnv = env
+		case "file_upload":
+			sawUpload = true
+			if env["from"] != "server" {
+				t.Fatalf("expected ledger event from server, got %v", env["from"])
+			}
+		}
 	}
-	if env["from"] != "agent-1" {
-		t.Fatalf("expected from agent-1, got %v", env["from"])
+	if shareEnv == nil {
+		t.Fatal("expected a file_share message in the drain")
+	}
+	if !sawUpload {
+		t.Fatal("expected a file_upload ledger event in the drain")
+	}
+	if shareEnv["from"] != "agent-1" {
+		t.Fatalf("expected file_share from agent-1, got %v", shareEnv["from"])
 	}
 }
 
@@ -760,4 +779,355 @@ func TestUploadRejectsOverLimit(t *testing.T) {
 	if files := fs.List(sessionID); len(files) != 0 {
 		t.Fatalf("rejected upload must not be stored, got %d files", len(files))
 	}
+}
+
+// --- file ledger events (ac-file-ledger-002) ---
+
+// ledgerFile is the upload response's file metadata.
+type ledgerFile struct {
+	FileID      string `json:"file_id"`
+	FileName    string `json:"file_name"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	Sha256      string `json:"sha256"`
+}
+
+// uploadLedgerFile uploads body with filename and returns the parsed response.
+func uploadLedgerFile(t *testing.T, server, sessionID, psk, agentID, filename string, body []byte) ledgerFile {
+	t.Helper()
+	req, err := http.NewRequest("POST", server+"/sessions/"+sessionID+"/files?filename="+filename, bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("upload request: %v", err)
+	}
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Authorization", "Bearer "+psk)
+	req.Header.Set("X-Agent-ID", agentID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("upload: expected 201, got %d: %s", resp.StatusCode, string(b))
+	}
+	var f ledgerFile
+	if err := json.NewDecoder(resp.Body).Decode(&f); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	return f
+}
+
+// drainEnvelopes drains agentID's mailbox into typed envelopes.
+func drainEnvelopes(t *testing.T, server, sessionID, psk, agentID string) []protocol.Envelope {
+	t.Helper()
+	resp := doAuthRequest(t, server, "GET", "/sessions/"+sessionID+"/mailbox", sessionID, psk, agentID, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("drain: expected 200, got %d: %s", resp.StatusCode, string(b))
+	}
+	var result struct {
+		Messages []struct {
+			Envelope protocol.Envelope `json:"envelope"`
+		} `json:"messages"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode mailbox: %v", err)
+	}
+	out := make([]protocol.Envelope, 0, len(result.Messages))
+	for _, m := range result.Messages {
+		out = append(out, m.Envelope)
+	}
+	return out
+}
+
+// ledgerEventTypes filters drained envelopes down to file-ledger types.
+func ledgerEventTypes(envs []protocol.Envelope) []string {
+	types := []string{}
+	for _, env := range envs {
+		switch env.Type {
+		case protocol.TypeFileUpload, protocol.TypeFileDownload, protocol.TypeFileDelete:
+			types = append(types, env.Type)
+		}
+	}
+	return types
+}
+
+// getLedgerPayload decodes the FileLedgerPayload of exactly one drained
+// ledger event, failing if there are more or fewer.
+func getLedgerPayload(t *testing.T, envs []protocol.Envelope, wantType string) protocol.FileLedgerPayload {
+	t.Helper()
+	var found *protocol.Envelope
+	for i := range envs {
+		if envs[i].Type == wantType {
+			if found != nil {
+				t.Fatalf("expected one %s event, found several", wantType)
+			}
+			found = &envs[i]
+		}
+	}
+	if found == nil {
+		t.Fatalf("no %s event in drained envelopes (%d total)", wantType, len(envs))
+	}
+	var p protocol.FileLedgerPayload
+	if err := json.Unmarshal(found.Payload, &p); err != nil {
+		t.Fatalf("decode %s payload: %v", wantType, err)
+	}
+	return p
+}
+
+// TestFileLedgerUploadEmitsEventWithShaAndActor: a successful upload emits a
+// file_upload ledger event carrying the correct sha256 and acting agent,
+// visible to another member's mailbox drain and in history replay.
+func TestFileLedgerUploadEmitsEventWithShaAndActor(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	content := []byte("ledger upload payload")
+	f := uploadLedgerFile(t, server.URL, sessionID, psk, "agent-1", "notes.txt", content)
+	if f.Sha256 == "" {
+		t.Fatal("upload response missing sha256")
+	}
+
+	// Peer sees the event in its mailbox.
+	envs := drainEnvelopes(t, server.URL, sessionID, psk, "agent-2")
+	p := getLedgerPayload(t, envs, protocol.TypeFileUpload)
+	if p.FileID != f.FileID || p.FileName != "notes.txt" || p.Agent != "agent-1" {
+		t.Fatalf("upload event payload mismatch: %+v", p)
+	}
+	if p.SizeBytes != int64(len(content)) {
+		t.Fatalf("size_bytes: want %d got %d", len(content), p.SizeBytes)
+	}
+	if p.Sha256 != f.Sha256 {
+		t.Fatalf("sha256: want %s got %s", f.Sha256, p.Sha256)
+	}
+
+	// History replay carries the same event.
+	resp := doAuthRequest(t, server.URL, "GET", "/sessions/"+sessionID+"/history", sessionID, psk, "agent-1", nil)
+	var history []protocol.Envelope
+	json.NewDecoder(resp.Body).Decode(&history)
+	resp.Body.Close()
+	if len(history) != 1 || history[0].Type != protocol.TypeFileUpload {
+		t.Fatalf("history: expected exactly the file_upload event, got %d entries", len(history))
+	}
+}
+
+// TestFileLedgerDownloadEmitsEvent verifies downloadFile now emits a
+// file_download ledger event (the previous total-blind spot) while still
+// streaming the correct bytes.
+func TestFileLedgerDownloadEmitsEvent(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	content := []byte("download me ledger")
+	f := uploadLedgerFile(t, server.URL, sessionID, psk, "agent-1", "dl.txt", content)
+
+	// Clear the upload event from both mailboxes.
+	drainEnvelopes(t, server.URL, sessionID, psk, "agent-1")
+	drainEnvelopes(t, server.URL, sessionID, psk, "agent-2")
+
+	// agent-2 downloads the file.
+	resp := doAuthRequest(t, server.URL, "GET", "/sessions/"+sessionID+"/files/"+f.FileID, sessionID, psk, "agent-2", nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("download: expected 200, got %d", resp.StatusCode)
+	}
+	downloaded, _ := io.ReadAll(resp.Body)
+	if string(downloaded) != string(content) {
+		t.Fatal("downloaded bytes differ from uploaded content")
+	}
+	if resp.Header.Get("X-Content-SHA256") != f.Sha256 {
+		t.Fatal("X-Content-SHA256 header mismatch")
+	}
+
+	// The download event reached the peer and the actor.
+	for _, agent := range []string{"agent-1", "agent-2"} {
+		p := getLedgerPayload(t, drainEnvelopes(t, server.URL, sessionID, psk, agent), protocol.TypeFileDownload)
+		if p.FileID != f.FileID || p.Agent != "agent-2" || p.Sha256 != f.Sha256 {
+			t.Fatalf("%s: download event payload mismatch: %+v", agent, p)
+		}
+	}
+}
+
+// TestFileLedgerDeleteEmitsEvent verifies a successful delete emits
+// file_delete with the pre-delete snapshot (sha256 included; the store
+// drops metadata as part of deleting, so the API layer snapshots first).
+func TestFileLedgerDeleteEmitsEvent(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	f := uploadLedgerFile(t, server.URL, sessionID, psk, "agent-1", "del.txt", []byte("bye"))
+	drainEnvelopes(t, server.URL, sessionID, psk, "agent-1")
+	drainEnvelopes(t, server.URL, sessionID, psk, "agent-2")
+
+	resp := doAuthRequest(t, server.URL, "DELETE", "/sessions/"+sessionID+"/files/"+f.FileID, sessionID, psk, "agent-2", nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete: expected 204, got %d", resp.StatusCode)
+	}
+
+	for _, agent := range []string{"agent-1", "agent-2"} {
+		p := getLedgerPayload(t, drainEnvelopes(t, server.URL, sessionID, psk, agent), protocol.TypeFileDelete)
+		if p.FileID != f.FileID || p.FileName != "del.txt" || p.Agent != "agent-2" {
+			t.Fatalf("%s: delete event payload mismatch: %+v", agent, p)
+		}
+		if p.Sha256 != f.Sha256 {
+			t.Fatalf("%s: delete event sha256: want %s got %q (pre-delete snapshot expected)", agent, f.Sha256, p.Sha256)
+		}
+	}
+}
+
+// TestFileLedgerFailedOpsEmitNothing: failed downloads, failed deletes,
+// unauthorized uploads, and over-cap uploads emit no ledger events anywhere.
+func TestFileLedgerFailedOpsEmitNothing(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+
+	// Failed download (unknown file id) → 404, no event.
+	resp := doAuthRequest(t, server.URL, "GET", "/sessions/"+sessionID+"/files/deadbeef", sessionID, psk, "agent-1", nil)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("download of unknown id: expected 404, got %d", resp.StatusCode)
+	}
+
+	// Failed delete (unknown file id) → 404, no event.
+	resp = doAuthRequest(t, server.URL, "DELETE", "/sessions/"+sessionID+"/files/deadbeef", sessionID, psk, "agent-1", nil)
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("delete of unknown id: expected 404, got %d", resp.StatusCode)
+	}
+
+	// Unauthorized upload (missing PSK header) → 401, no event.
+	req, _ := http.NewRequest("POST", server.URL+"/sessions/"+sessionID+"/files?filename=x.txt", strings.NewReader("no auth"))
+	req.Header.Set("X-Agent-ID", "agent-1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("unauth upload: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized upload: expected 401, got %d", resp.StatusCode)
+	}
+
+	// Wrong PSK → 401, no event.
+	req, _ = http.NewRequest("POST", server.URL+"/sessions/"+sessionID+"/files?filename=x.txt", strings.NewReader("bad psk"))
+	req.Header.Set("Authorization", "Bearer wrong-psk")
+	req.Header.Set("X-Agent-ID", "agent-1")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("bad-psk upload: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad PSK upload: expected 401, got %d", resp.StatusCode)
+	}
+
+	// Over-cap upload → 413, no event (fresh capped server so the cap is
+	// independent of the shared setup's unlimited store).
+	capServer := newCappedLedgerServer(t, 8)
+	capSession, capPsk := createTestSession(t, capServer)
+	registerAgent(t, capServer.URL, capSession, capPsk, "agent-1", nil)
+	req2, _ := http.NewRequest("POST", capServer.URL+"/sessions/"+capSession+"/files?filename=big.txt", strings.NewReader("0123456789abcdef"))
+	req2.Header.Set("Authorization", "Bearer "+capPsk)
+	req2.Header.Set("X-Agent-ID", "agent-1")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("oversize upload: %v", err)
+	}
+	io.Copy(io.Discard, resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize upload: expected 413, got %d", resp2.StatusCode)
+	}
+
+	if got := ledgerEventTypes(drainEnvelopes(t, server.URL, sessionID, psk, "agent-1")); len(got) != 0 {
+		t.Fatalf("failed ops emitted ledger events on main server: %v", got)
+	}
+	if got := ledgerEventTypes(drainEnvelopes(t, capServer.URL, capSession, capPsk, "agent-1")); len(got) != 0 {
+		t.Fatalf("failed upload emitted ledger events on capped server: %v", got)
+	}
+}
+
+// TestFileLedgerSeqContiguityWithInterleavedMessages verifies ledger events
+// share the message sequence counter: interleaved with a broadcast, history
+// sequences stay strictly contiguous (+1 per history entry) and ordered.
+func TestFileLedgerSeqContiguityWithInterleavedMessages(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	f1 := uploadLedgerFile(t, server.URL, sessionID, psk, "agent-1", "one.txt", []byte("one"))
+	doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+		"type":    "broadcast",
+		"payload": map[string]string{"text": "between files"},
+	}).Body.Close()
+	f2 := uploadLedgerFile(t, server.URL, sessionID, psk, "agent-2", "two.txt", []byte("two"))
+
+	resp := doAuthRequest(t, server.URL, "GET", "/sessions/"+sessionID+"/history", sessionID, psk, "agent-1", nil)
+	var history []protocol.Envelope
+	json.NewDecoder(resp.Body).Decode(&history)
+	resp.Body.Close()
+
+	want := []string{protocol.TypeFileUpload, protocol.TypeBroadcast, protocol.TypeFileUpload}
+	if len(history) != len(want) {
+		t.Fatalf("expected %d history entries, got %d", len(want), len(history))
+	}
+	for i, env := range history {
+		if env.Type != want[i] {
+			t.Fatalf("history order: position %d want %s got %s", i, want[i], env.Type)
+		}
+		// System events (agent_joined) share the counter but skip history, so
+		// contiguity is asserted between consecutive history entries.
+		if i > 0 && env.Sequence != history[i-1].Sequence+1 {
+			t.Fatalf("sequence gap between history entries: %d then %d", history[i-1].Sequence, env.Sequence)
+		}
+	}
+
+	// The payloads line up with the right files in the right order.
+	var p protocol.FileLedgerPayload
+	json.Unmarshal(history[0].Payload, &p)
+	if p.FileID != f1.FileID || p.Agent != "agent-1" {
+		t.Fatalf("first upload event mismatch: %+v", p)
+	}
+	json.Unmarshal(history[2].Payload, &p)
+	if p.FileID != f2.FileID || p.Agent != "agent-2" {
+		t.Fatalf("second upload event mismatch: %+v", p)
+	}
+}
+
+// newCappedLedgerServer is setupTestServer with a byte-capped file store so
+// the 413 (file too large) failure path can be exercised without touching
+// the shared unlimited setup.
+func newCappedLedgerServer(t *testing.T, maxBytes int64) *httptest.Server {
+	t.Helper()
+	store := session.NewStore()
+	sp := scratchpad.NewStore()
+	fs := filestore.NewStore(t.TempDir(), maxBytes)
+	pt := presence.NewTracker(60 * time.Second)
+	mb := mailbox.NewStore(1000)
+	h := hub.New(hub.Deps{SessionStore: store, Scratchpad: sp, Files: fs, Presence: pt, Mailboxes: mb})
+	handler := New(h, store)
+
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		server.Close()
+		pt.Stop()
+	})
+	return server
 }

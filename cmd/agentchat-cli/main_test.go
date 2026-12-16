@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -258,5 +259,114 @@ func TestWatchdogToleratesHealthyStream(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watchSSE did not exit on quit")
+	}
+}
+
+// --- file-ledger transcript rendering (ac-file-ledger-002) ---
+
+// ledgerTestEnv builds a minimal CLI carrying a transcript writer over an
+// in-memory buffer, mirroring the harness pattern of the transcript tests
+// above.
+type ledgerTestEnv struct {
+	path string
+	tw   *transcriptWriter
+}
+
+func newLedgerTestEnv(t *testing.T) *ledgerTestEnv {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	tw, err := openTranscript(path)
+	if err != nil {
+		t.Fatalf("open transcript: %v", err)
+	}
+	t.Cleanup(func() { tw.Close() })
+	return &ledgerTestEnv{tw: tw, path: path}
+}
+
+func ledgerEnvelope(seq int64, envType string, p protocol.FileLedgerPayload) protocol.Envelope {
+	raw, _ := json.Marshal(p)
+	return protocol.Envelope{
+		Type:      envType,
+		SessionID: "sess",
+		From:      "server",
+		To:        "*",
+		Payload:   raw,
+		Sequence:  seq,
+		Timestamp: time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC),
+	}
+}
+
+// TestTranscriptRendersFileLedgerEvents: upload/download/delete events land
+// in the transcript as normal "in" records with a readable metadata line in
+// the text field — no file contents, same record shape.
+func TestTranscriptRendersFileLedgerEvents(t *testing.T) {
+	env := newLedgerTestEnv(t)
+
+	p := protocol.FileLedgerPayload{
+		FileID: "abc123", FileName: "report.csv", ContentType: "text/csv",
+		SizeBytes: 813, Sha256: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b", Agent: "agentA",
+	}
+	env.tw.writeIn(ledgerEnvelope(43, protocol.TypeFileUpload, p))
+	env.tw.writeIn(ledgerEnvelope(44, protocol.TypeFileDownload, p))
+	env.tw.writeIn(ledgerEnvelope(45, protocol.TypeFileDelete, p))
+	env.tw.Close()
+
+	data, err := os.ReadFile(env.path)
+	if err != nil {
+		t.Fatalf("read transcript: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSONL lines, got %d", len(lines))
+	}
+
+	var recs []transcriptRecord
+	for i, line := range lines {
+		var r transcriptRecord
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("line %d not valid JSON: %v", i, err)
+		}
+		recs = append(recs, r)
+	}
+
+	wantTypes := []string{protocol.TypeFileUpload, protocol.TypeFileDownload, protocol.TypeFileDelete}
+	for i, r := range recs {
+		if r.Direction != "in" || r.Seq != int64(43+i) || r.Type != wantTypes[i] {
+			t.Fatalf("record %d shape: %+v", i, r)
+		}
+		if r.From != "server" || r.To != "*" {
+			t.Fatalf("record %d route: %+v", i, r)
+		}
+	}
+
+	for i, r := range recs {
+		for _, want := range []string{"report.csv", "text/csv", "813 bytes", "agentA", "abc123"} {
+			if !strings.Contains(r.Text, want) {
+				t.Fatalf("record %d text %q missing %q", i, r.Text, want)
+			}
+		}
+	}
+
+	// Digest is truncated for readability but present.
+	if !strings.Contains(recs[0].Text, "sha256:1a2b3c4d5e6f...") {
+		t.Fatalf("record 0 text missing truncated digest: %q", recs[0].Text)
+	}
+}
+
+// TestFileLedgerTextNonLedgerPassthrough: non-ledger events get no special
+// rendering (empty string → generic payload path applies).
+func TestFileLedgerTextNonLedgerPassthrough(t *testing.T) {
+	raw, _ := json.Marshal(map[string]string{"text": "hi"})
+	if got := fileLedgerText("message", raw); got != "" {
+		t.Fatalf("message: want empty, got %q", got)
+	}
+	if got := fileLedgerText("agent_joined", nil); got != "" {
+		t.Fatalf("agent_joined: want empty, got %q", got)
+	}
+
+	// Malformed payload on a ledger type degrades to "" (generic path),
+	// never panics.
+	if got := fileLedgerText(protocol.TypeFileUpload, json.RawMessage("{not json")); got != "" {
+		t.Fatalf("malformed: want empty, got %q", got)
 	}
 }

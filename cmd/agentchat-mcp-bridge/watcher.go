@@ -414,6 +414,13 @@ func (b *Bridge) handleSSEEvent(sseEventType, data string) {
 		if env.To != b.agentID {
 			return
 		}
+	case "file_upload", "file_download", "file_delete":
+		// Server file-ledger events are an audit trail, not wake-ups: a
+		// peer announcing a file still arrives as an explicit file_share
+		// message (the wake path). The ledger rides the watch stream and
+		// history for every member's transcript; waking the agent for
+		// every file operation would signal it about its own uploads.
+		return
 	case "scratchpad_update":
 		// Session-wide state changes worth waking the agent for — unless it
 		// made the change itself and already knows.

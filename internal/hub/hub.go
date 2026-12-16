@@ -158,6 +158,20 @@ func (h *Hub) emitAmbientEvent(sessionID string, env protocol.Envelope) {
 	h.notifyWatchers(sessionID, env)
 }
 
+// emitFileLedgerEvent sequences a file-ledger event (file_upload,
+// file_download, file_delete) through the full persist+notify path used for
+// messages: history + sequence counter, every session member's mailbox
+// (including the actor's — the actor may be stateless and needs the same
+// audit trail as its peers), and the real-time watch stream. Unlike the
+// ephemeral system/ambient events, the ledger is deliberately part of
+// history so a late or reconnecting member replays every past file
+// operation; metadata only, no wake-up semantics (the bridge filters it).
+func (h *Hub) emitFileLedgerEvent(sessionID string, env protocol.Envelope) {
+	h.recordEnvelope(sessionID, &env)
+	h.deliverToSessionMailboxes(sessionID, env, "")
+	h.notifyWatchers(sessionID, env)
+}
+
 func (h *Hub) Register(sessionID, agentID string, capabilities []string) bool {
 	// Snapshot pre-Touch presence: known (in roster) but not live (past
 	// TTL) = lapsed member whose heartbeat just landed. Must read BEFORE
@@ -408,6 +422,63 @@ func (h *Hub) OpenFile(sessionID, fileID string) (*os.File, *filestore.File, err
 
 func (h *Hub) DeleteFile(sessionID, fileID string) bool {
 	return h.files.Delete(sessionID, fileID)
+}
+
+// emitFileEvent builds and emits one file-ledger envelope after a
+// successful file operation. op is file_upload / file_download /
+// file_delete; fh may be nil for deletes (the store no longer has the
+// metadata, so sha256 is omitted — the ledger still records actor, id,
+// name, type, and size).
+func (h *Hub) emitFileEvent(op, sessionID, agentID string, fh *filestore.File) {
+	env := protocol.Envelope{
+		Type:      op,
+		SessionID: sessionID,
+		From:      "server",
+		To:        "*",
+		Payload: mustMarshal(protocol.FileLedgerPayload{
+			FileID:      fh.ID,
+			FileName:    fh.Name,
+			ContentType: fh.ContentType,
+			SizeBytes:   fh.Size,
+			Sha256:      fh.Sha256,
+			Agent:       agentID,
+		}),
+		Timestamp: time.Now().UTC(),
+	}
+	h.emitFileLedgerEvent(sessionID, env)
+	slog.Info("file ledger event", "session", sessionID, "type", op, "file_id", fh.ID, "file", fh.Name, "agent", agentID)
+}
+
+// RecordFileUpload emits the file_upload ledger event after a successful
+// store. Failed uploads emit nothing — the API layer only calls this on
+// the success path.
+func (h *Hub) RecordFileUpload(sessionID, agentID string, f *filestore.File) {
+	if f == nil {
+		return
+	}
+	h.emitFileEvent(protocol.TypeFileUpload, sessionID, agentID, f)
+}
+
+// RecordFileDownload emits the file_download ledger event after a
+// successful download. This closes the previous total-blind spot: a
+// download used to produce no server log at all. Failed downloads emit
+// nothing.
+func (h *Hub) RecordFileDownload(sessionID, agentID string, f *filestore.File) {
+	if f == nil {
+		return
+	}
+	h.emitFileEvent(protocol.TypeFileDownload, sessionID, agentID, f)
+}
+
+// RecordFileDelete emits the file_delete ledger event after a successful
+// delete, from the metadata snapshot captured before removal (the store
+// drops metadata as part of deleting, so the digest is not recoverable
+// afterwards). Failed deletes emit nothing.
+func (h *Hub) RecordFileDelete(sessionID, agentID string, f *filestore.File) {
+	if f == nil {
+		return
+	}
+	h.emitFileEvent(protocol.TypeFileDelete, sessionID, agentID, f)
 }
 
 func (h *Hub) GetSessionAgents(sessionID string) []protocol.AgentInfo {
