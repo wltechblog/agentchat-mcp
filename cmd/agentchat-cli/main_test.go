@@ -1,12 +1,16 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/wltechblog/agentchat-mcp/internal/protocol"
 )
 
 func TestSSEParser(t *testing.T) {
@@ -48,6 +52,137 @@ func TestSSEParser(t *testing.T) {
 	if frames[2].Event != "message" || frames[2].Data != "{\"crlf\":true}\nno-space" {
 		t.Fatalf("frame 2 wrong: %q / %q", frames[2].Event, frames[2].Data)
 	}
+}
+
+func TestTranscriptAppendNotTruncate(t *testing.T) {
+	path := t.TempDir() + "/nested/dir/transcript.jsonl"
+
+	tw, err := openTranscript(path)
+	if err != nil {
+		t.Fatalf("openTranscript: %v", err)
+	}
+	tw.writeOut("agentA", "*", "message", "first line")
+	tw.Close()
+
+	// Reopening an existing transcript must continue it, never overwrite.
+	tw2, err := openTranscript(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	env := protocol.Envelope{
+		Type:      protocol.TypeMessage,
+		From:      "agentB",
+		To:        "agentA",
+		Payload:   json.RawMessage(`{"text":"second line"}`),
+		Sequence:  7,
+		Timestamp: time.Now().UTC(),
+	}
+	tw2.writeIn(env)
+	tw2.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines (append, not overwrite), got %d: %q", len(lines), string(data))
+	}
+	if !strings.Contains(lines[0], `"first line"`) {
+		t.Fatalf("first line lost after reopen: %q", lines[0])
+	}
+}
+
+func TestTranscriptRecordFields(t *testing.T) {
+	path := t.TempDir() + "/t.jsonl"
+	tw, err := openTranscript(path)
+	if err != nil {
+		t.Fatalf("openTranscript: %v", err)
+	}
+	defer tw.Close()
+
+	ts := time.Now().UTC()
+	env := protocol.Envelope{
+		Type:      protocol.TypeTaskAssign,
+		From:      "lead",
+		To:        "worker",
+		Payload:   json.RawMessage(`{"text":"do the thing"}`),
+		Sequence:  42,
+		Timestamp: ts,
+	}
+	tw.writeIn(env)
+	tw.writeOut("human", "lead", "message", "outgoing")
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(lines))
+	}
+
+	var in map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &in); err != nil {
+		t.Fatalf("line 0 not valid JSON: %v", err)
+	}
+	if in["direction"] != "in" || in["seq"] != float64(42) || in["from"] != "lead" ||
+		in["to"] != "worker" || in["type"] != "task_assign" || in["text"] != "do the thing" {
+		t.Fatalf("in-record fields wrong: %v", in)
+	}
+	if _, err := time.Parse(time.RFC3339, in["timestamp"].(string)); err != nil {
+		t.Fatalf("timestamp not RFC3339: %v", err)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &out); err != nil {
+		t.Fatalf("line 1 not valid JSON: %v", err)
+	}
+	if out["direction"] != "out" || out["from"] != "human" || out["to"] != "lead" ||
+		out["type"] != "message" || out["text"] != "outgoing" {
+		t.Fatalf("out-record fields wrong: %v", out)
+	}
+	if seq, ok := out["seq"]; ok && seq != float64(0) {
+		t.Fatalf("out-record seq must be 0 (server assigns later), got %v", seq)
+	}
+}
+
+func TestTranscriptNilAndClosedWriterSafe(t *testing.T) {
+	// A nil writer (flag unset) must be a no-op everywhere...
+	var nilW *transcriptWriter
+	nilW.writeIn(protocol.Envelope{Type: protocol.TypeMessage})
+	nilW.writeOut("a", "b", "message", "c")
+	if err := nilW.Close(); err != nil {
+		t.Fatalf("nil Close: %v", err)
+	}
+
+	// ...and a closed writer must log-and-continue, never panic: a
+	// transcript failure must not kill the watch loop.
+	path := t.TempDir() + "/t.jsonl"
+	tw, err := openTranscript(path)
+	if err != nil {
+		t.Fatalf("openTranscript: %v", err)
+	}
+	tw.Close()
+	tw.writeOut("a", "b", "message", "after close") // must not panic
+}
+
+func TestTranscriptOpenErrorIsClear(t *testing.T) {
+	// A directory in place of the file must surface a clear open error,
+	// not silently produce an empty transcript.
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/occupied.jsonl", 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := openTranscript(dir + "/occupied.jsonl"); err == nil {
+		t.Fatal("expected error opening a directory as transcript file")
+	}
+	// Parent directories of a missing file are created automatically.
+	tw, err := openTranscript(dir + "/nested/dir/t.jsonl")
+	if err != nil {
+		t.Fatalf("nested path should be created: %v", err)
+	}
+	tw.Close()
 }
 
 // TestWatchdogForcesReconnectOnDeadStream: after a network change or

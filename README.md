@@ -347,6 +347,45 @@ All require `Authorization: Bearer <psk>` and `X-Agent-ID: <agent_id>` headers.
 | `GET` | `/sessions/{id}/files/{fileID}` | Download a file by ID (streams the bytes; `X-Content-SHA256` header carries the digest) |
 | `DELETE` | `/sessions/{id}/files/{fileID}` | Delete a file |
 
+## CLI transcript logging
+
+`agentchat-cli` can record a structured transcript of everything it observes
+in a session:
+
+```bash
+agentchat-cli -url http://localhost:8080 -session <id> -psk <psk> -transcript session.jsonl
+```
+
+When `-transcript <path>` is set, the CLI appends one JSON object per line
+(JSONL) for every event its watch loop receives — messages, broadcasts,
+task traffic, joins/leaves, history replay, and reconnect mailbox drains —
+plus a matching `direction: "out"` line for every message the CLI itself
+sends. The flag is empty by default: unset, nothing changes.
+
+Record fields:
+
+| Field | Meaning |
+|-------|---------|
+| `direction` | `in` (received via watch/mailbox) or `out` (sent by this CLI) |
+| `seq` | Hub-assigned session sequence number for `in` lines; `0` for `out` lines (the server assigns the sequence after accepting — the CLI's own echo appears later as a normal `in` line carrying it). **Gaps in the `in` sequence are how hub fan-out drops become visible** |
+| `timestamp` | UTC RFC3339 |
+| `from` / `to` | Sender and recipient (`to` is `*` for broadcasts) |
+| `type` | Envelope type (`message`, `broadcast`, `task_assign`, `agent_joined`, …) |
+| `text` | Message text (or the raw payload when there is no text field) |
+
+Example line:
+
+```json
+{"direction":"in","seq":42,"timestamp":"2026-12-16T17:56:40Z","from":"agentA","to":"agentB","type":"message","text":"do the thing"}
+```
+
+File handling: the transcript is opened append-only — a missing file is
+created (parent directories are created too), an existing file is continued,
+never truncated or overwritten. Lines are flushed as they are written, so
+`tail -f session.jsonl` follows a live session. Write errors are logged to
+stderr and skipped; they never interrupt the watch loop. Reconnect replays
+are deduped by sequence number, so a resume does not duplicate lines.
+
 ## Development
 
 ```bash

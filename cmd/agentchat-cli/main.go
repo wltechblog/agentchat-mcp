@@ -74,6 +74,10 @@ type CLI struct {
 	lastSeq int64
 	// watchToken is issued by register so /watch URLs don't carry the PSK.
 	watchToken string
+	// transcript, when non-nil, appends a JSONL line for every event the
+	// watch loop observes and every message this CLI sends (transcript.go).
+	// Enabled by -transcript.
+	transcript *transcriptWriter
 	// WatchdogTimeout force-reconnects the SSE stream after this long with
 	// no bytes at all. The server pings every 5 minutes, so the default is
 	// twice that: a stream that misses two pings is dead — the usual state
@@ -88,6 +92,7 @@ func main() {
 	psk := flag.String("psk", "", "Session PSK")
 	agentID := flag.String("agent", "human", "Your agent ID (default: human)")
 	agentName := flag.String("name", "", "Your display name (default: agent ID)")
+	transcriptPath := flag.String("transcript", "", "append JSONL transcript of all traffic to this file (created if missing; existing file is continued, not overwritten)")
 	showVersion := flag.Bool("version", false, "Show version")
 	flag.Parse()
 
@@ -133,6 +138,19 @@ func main() {
 
 	if cli.agentName == "" {
 		cli.agentName = cli.agentID
+	}
+
+	// Transcript logging: disabled by default (zero behavior change when
+	// the flag is unset). Open it here, before the watch loop starts, so a
+	// bad path fails fast at startup with a clear error.
+	if *transcriptPath != "" {
+		tw, err := openTranscript(*transcriptPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		defer tw.Close()
+		cli.transcript = tw
 	}
 
 	cli.run()
@@ -356,7 +374,11 @@ func (c *CLI) sendBroadcast(text string) {
 	})
 	if err != nil {
 		fmt.Printf("%sSend failed: %v%s\n", colorRed, err, colorReset)
+		return
 	}
+	// Record the accepted send; the server-assigned sequence arrives later
+	// as this CLI's own echo on the watch stream (a normal "in" line).
+	c.transcript.writeOut(c.agentID, "*", "message", text)
 }
 
 func (c *CLI) sendDirect(to, text string) {
@@ -369,9 +391,12 @@ func (c *CLI) sendDirect(to, text string) {
 	})
 	if err != nil {
 		fmt.Printf("%sSend failed: %v%s\n", colorRed, err, colorReset)
-	} else {
-		fmt.Printf("%s  → %s%s\n", colorDim, to, colorReset)
+		return
 	}
+	// Record the accepted send; the server-assigned sequence arrives later
+	// as the recipient-side / echo traffic on the watch stream.
+	c.transcript.writeOut(c.agentID, to, "message", text)
+	fmt.Printf("%s  → %s%s\n", colorDim, to, colorReset)
 }
 
 func (c *CLI) showAgents() {
@@ -590,6 +615,10 @@ func (c *CLI) showEnvelope(eventType string, env protocol.Envelope) {
 		}
 		c.lastSeq = env.Sequence
 	}
+	// Transcript: everything hub-sequenced that survived the dedupe above —
+	// messages, broadcasts, task traffic, joins/leaves, history replay,
+	// mailbox drain. Write failures never kill the watch loop.
+	c.transcript.writeIn(env)
 	c.displayEnvelope(eventType, env)
 }
 
