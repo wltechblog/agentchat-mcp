@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wltechblog/agentchat-mcp/internal/signal"
+	"github.com/wltechblog/agentchat-mcp/internal/sse"
 )
 
 // lastSeq tracks the highest sequence number we've seen on the SSE stream, so
@@ -42,12 +43,13 @@ const (
 	sseMaxBackoff    = 30 * time.Second
 	sseHealthyUptime = 30 * time.Second
 
-	// The server pings idle SSE streams every 5 minutes. If nothing at all
-	// arrives for sseWatchdogTimeout (twice that) the connection is dead (a
-	// half-open TCP connection is indistinguishable from an idle one), so we
-	// force a reconnect instead of blocking on it forever. The timeout must
-	// stay above the ping interval or healthy idle streams get reconnected.
-	sseWatchdogTimeout = 10 * time.Minute
+	// The server pings idle SSE streams every sse.PingInterval. If nothing
+	// at all arrives for sseWatchdogTimeout the connection is dead (a
+	// half-open TCP connection is indistinguishable from an idle one), so
+	// we force a reconnect instead of blocking on it forever. The timeout
+	// must stay above the ping interval or healthy idle streams get
+	// reconnected — internal/sse documents and tests the shared contract.
+	sseWatchdogTimeout = sse.WatchdogTimeout // 45s = 3x the ping interval
 	sseWatchdogTick    = 5 * time.Second
 
 	// Wake-up signal send retries use the same capped exponential backoff.

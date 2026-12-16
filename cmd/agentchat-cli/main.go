@@ -18,6 +18,7 @@ import (
 
 	"github.com/wltechblog/agentchat-mcp/internal/httpx"
 	"github.com/wltechblog/agentchat-mcp/internal/protocol"
+	"github.com/wltechblog/agentchat-mcp/internal/sse"
 )
 
 const version = "1.0.0"
@@ -79,10 +80,11 @@ type CLI struct {
 	// Enabled by -transcript.
 	transcript *transcriptWriter
 	// WatchdogTimeout force-reconnects the SSE stream after this long with
-	// no bytes at all. The server pings every 5 minutes, so the default is
-	// twice that: a stream that misses two pings is dead — the usual state
-	// after a network change or wake-from-sleep, where a half-open TCP read
-	// would otherwise block forever. Zero means the 10-minute default.
+	// no bytes at all. The server pings every sse.PingInterval, so the
+	// default (sse.WatchdogTimeout) allows three ping intervals of headroom:
+	// a stream that misses every ping is dead — the usual state after a
+	// network change or wake-from-sleep, where a half-open TCP read would
+	// otherwise block forever. Zero means the sse.WatchdogTimeout default.
 	WatchdogTimeout time.Duration
 }
 
@@ -127,7 +129,7 @@ func main() {
 		agentID:         *agentID,
 		agentName:       *agentName,
 		client:          httpx.New(30 * time.Second),
-		WatchdogTimeout: 10 * time.Minute,
+		WatchdogTimeout: sse.WatchdogTimeout,
 	}
 
 	if *sessionID == "" || *psk == "" {
@@ -485,7 +487,7 @@ func (c *CLI) watchSSE(quit <-chan struct{}) error {
 
 	watchdogTimeout := c.WatchdogTimeout
 	if watchdogTimeout <= 0 {
-		watchdogTimeout = 10 * time.Minute
+		watchdogTimeout = sse.WatchdogTimeout
 	}
 
 	// streamCtx is cancelable by the idle watchdog: after a network change
@@ -578,8 +580,9 @@ func (w *watchdogBody) Read(p []byte) (int, error) {
 
 // watchdog cancels the stream context when no bytes have arrived for
 // timeout — the same protection the bridge's watcher has. The server pings
-// idle streams every 5 minutes, so a stream that is truly alive never trips
-// it (the timeout is twice the ping interval).
+// idle streams every sse.PingInterval, so a stream that is truly alive
+// never trips it (the timeout is sse.WatchdogTimeout, three ping
+// intervals of headroom).
 func (c *CLI) watchdog(streamCtx context.Context, cancel context.CancelFunc, lastRead *atomic.Int64, timeout time.Duration, stop <-chan struct{}) {
 	tick := timeout / 4
 	if tick < 10*time.Millisecond {
