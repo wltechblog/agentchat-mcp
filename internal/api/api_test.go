@@ -217,12 +217,16 @@ func TestBroadcastViaMailbox(t *testing.T) {
 	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
 	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
 	registerAgent(t, server.URL, sessionID, psk, "agent-3", nil)
+	// Broadcast is human-only (ac-broadcast-control-001): the human joins
+	// with its capability marker, exactly as agentchat-cli registers.
+	registerAgent(t, server.URL, sessionID, psk, protocol.ReservedHumanID, []string{"chat", protocol.HumanCapability})
 
 	drainMailbox(t, server.URL, sessionID, psk, "agent-1")
 	drainMailbox(t, server.URL, sessionID, psk, "agent-2")
 	drainMailbox(t, server.URL, sessionID, psk, "agent-3")
+	drainMailbox(t, server.URL, sessionID, psk, protocol.ReservedHumanID)
 
-	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
 		"type":    "broadcast",
 		"payload": map[string]string{"text": "hello all"},
 	})
@@ -241,9 +245,16 @@ func TestBroadcastViaMailbox(t *testing.T) {
 		t.Fatalf("expected 1 broadcast for agent-3, got %d", len(msgs3))
 	}
 
+	// agent-1 is an ordinary member now and must have received the human's
+	// broadcast; the human sender must have received nothing (no
+	// self-delivery, matching legacy Broadcast behavior).
 	msgs1 := drainMailbox(t, server.URL, sessionID, psk, "agent-1")
-	if len(msgs1) != 0 {
-		t.Fatalf("expected 0 messages for sender, got %d", len(msgs1))
+	if len(msgs1) != 1 {
+		t.Fatalf("expected 1 broadcast for agent-1, got %d", len(msgs1))
+	}
+	msgsH := drainMailbox(t, server.URL, sessionID, psk, protocol.ReservedHumanID)
+	if len(msgsH) != 0 {
+		t.Fatalf("expected 0 messages for human sender, got %d", len(msgsH))
 	}
 }
 
@@ -437,7 +448,7 @@ func TestHistoryRequest(t *testing.T) {
 	drainMailbox(t, server.URL, sessionID, psk, "agent-2")
 
 	for i := 0; i < 3; i++ {
-		doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+		doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
 			"type":    "broadcast",
 			"payload": map[string]string{"text": "msg"},
 		}).Body.Close()
@@ -458,11 +469,12 @@ func TestHistoryRequestAfterSequence(t *testing.T) {
 	sessionID, psk := createTestSession(t, server)
 	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
 	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+	registerAgent(t, server.URL, sessionID, psk, protocol.ReservedHumanID, []string{"chat", protocol.HumanCapability})
 
 	drainMailbox(t, server.URL, sessionID, psk, "agent-2")
 
 	for i := 0; i < 5; i++ {
-		doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+		doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
 			"type":    "broadcast",
 			"payload": map[string]string{"text": "msg"},
 		}).Body.Close()
@@ -1070,7 +1082,8 @@ func TestFileLedgerSeqContiguityWithInterleavedMessages(t *testing.T) {
 	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
 
 	f1 := uploadLedgerFile(t, server.URL, sessionID, psk, "agent-1", "one.txt", []byte("one"))
-	doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+	// Broadcast is human-only (ac-broadcast-control-001).
+	doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
 		"type":    "broadcast",
 		"payload": map[string]string{"text": "between files"},
 	}).Body.Close()
@@ -1130,4 +1143,202 @@ func newCappedLedgerServer(t *testing.T, maxBytes int64) *httptest.Server {
 		pt.Stop()
 	})
 	return server
+}
+
+// --- ac-broadcast-control-001 contract tests -------------------------------
+//
+// (1) "human" is a reserved agent id — only a caller carrying the
+// HumanCapability marker may bind it; (2) POST /broadcast answers 403 for
+// every caller except the bound human; (3) POST /messages accepts a single
+// id, an array of ids (deduped, all-or-nothing roster check), or ["*"] as
+// the deliberate send-to-all form that replaces agent broadcasting.
+
+func TestRegisterRejectsAgentClaimingHumanID(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/register", sessionID, psk, protocol.ReservedHumanID, map[string]any{
+		"agent_name":   "sneaky",
+		"capabilities": []string{"chat"}, // no human marker
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for agent claiming %q, got %d", protocol.ReservedHumanID, resp.StatusCode)
+	}
+
+	// The legitimate human (capability marker present) still binds fine,
+	// proving the block is capability-scoped, not a blanket name ban.
+	resp2 := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/register", sessionID, psk, protocol.ReservedHumanID, map[string]any{
+		"agent_name":   "the human",
+		"capabilities": []string{"chat", protocol.HumanCapability},
+	})
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for human registration, got %d", resp2.StatusCode)
+	}
+}
+
+func TestHumanRebindAfterPresenceLapse(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+
+	// First bind: the human registers with its capability marker (as
+	// agentchat-cli always does).
+	registerAgent(t, server.URL, sessionID, psk, protocol.ReservedHumanID, []string{"chat", protocol.HumanCapability})
+
+	// Re-bind after presence lapse: one id = one presence slot; the
+	// newer registration simply wins, no purge or conflict dance.
+	registerAgent(t, server.URL, sessionID, psk, protocol.ReservedHumanID, []string{"chat", protocol.HumanCapability})
+
+	// The bound human still holds its broadcast right after re-binding.
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
+		"type":    "broadcast",
+		"payload": map[string]string{"text": "still me"},
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for human broadcast after re-bind, got %d", resp.StatusCode)
+	}
+}
+
+func TestBroadcastRejectsNonHumanCaller(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, protocol.ReservedHumanID, []string{"chat", protocol.HumanCapability})
+
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+		"type":    "broadcast",
+		"payload": map[string]string{"text": "agents cannot broadcast"},
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for agent broadcast, got %d", resp.StatusCode)
+	}
+
+	// The human still can.
+	resp2 := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
+		"type":    "broadcast",
+		"payload": map[string]string{"text": "human broadcast"},
+	})
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for human broadcast, got %d", resp2.StatusCode)
+	}
+}
+
+func TestMessagesToAllMarkerFanout(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+	registerAgent(t, server.URL, sessionID, psk, protocol.ReservedHumanID, []string{"chat", protocol.HumanCapability})
+
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/messages", sessionID, psk, "agent-1", map[string]any{
+		"to":      []string{protocol.AllAgentsMarker},
+		"type":    "message",
+		"payload": map[string]string{"text": "to everyone"},
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for to:[\"*\"], got %d", resp.StatusCode)
+	}
+
+	for _, id := range []string{"agent-2", protocol.ReservedHumanID} {
+		msgs := drainMailbox(t, server.URL, sessionID, psk, id)
+		if len(msgs) != 1 {
+			t.Fatalf("expected 1 message for %s, got %d", id, len(msgs))
+		}
+		env, _ := msgs[0]["envelope"].(map[string]any)
+		if env == nil || env["from"] != "agent-1" {
+			t.Fatalf("expected from=agent-1 for %s, got %v", id, msgs[0])
+		}
+	}
+	if got := drainMailbox(t, server.URL, sessionID, psk, "agent-1"); len(got) != 0 {
+		t.Fatalf("expected 0 self-delivery for sender, got %d", len(got))
+	}
+}
+
+func TestMessagesStringArrayCompat(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	// Legacy single-string form still works (backward compatibility).
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/messages", sessionID, psk, "agent-1", map[string]any{
+		"to":      "agent-2",
+		"type":    "message",
+		"payload": map[string]string{"text": "classic"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for string 'to', got %d", resp.StatusCode)
+	}
+	if got := drainMailbox(t, server.URL, sessionID, psk, "agent-2"); len(got) != 1 {
+		t.Fatalf("expected 1 message for agent-2, got %d", len(got))
+	}
+}
+
+func TestMessagesRecipientsDedupe(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/messages", sessionID, psk, "agent-1", map[string]any{
+		"to":      []string{"agent-2", "agent-2", "agent-2"},
+		"type":    "message",
+		"payload": map[string]string{"text": "once only"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	msgs := drainMailbox(t, server.URL, sessionID, psk, "agent-2")
+	if len(msgs) != 1 {
+		t.Fatalf("expected dedupe to 1 message, got %d", len(msgs))
+	}
+}
+
+func TestMessagesRejectsMixedStarAndIds(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/messages", sessionID, psk, "agent-1", map[string]any{
+		"to":      []string{protocol.AllAgentsMarker, "agent-2"},
+		"type":    "message",
+		"payload": map[string]string{"text": "ambiguous"},
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mixed [\"*\", id], got %d", resp.StatusCode)
+	}
+	if got := drainMailbox(t, server.URL, sessionID, psk, "agent-2"); len(got) != 0 {
+		t.Fatalf("expected no delivery on rejected request, got %d", len(got))
+	}
+}
+
+func TestMessagesToUnknownRecipient400(t *testing.T) {
+	server, _ := setupTestServer(t)
+	sessionID, psk := createTestSession(t, server)
+	registerAgent(t, server.URL, sessionID, psk, "agent-1", nil)
+	registerAgent(t, server.URL, sessionID, psk, "agent-2", nil)
+
+	// All-or-nothing: one unknown id in the list rejects the whole
+	// request so senders never guess which legs fired.
+	resp := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/messages", sessionID, psk, "agent-1", map[string]any{
+		"to":      []string{"agent-2", "ghost-agent"},
+		"type":    "message",
+		"payload": map[string]string{"text": "half-addressed"},
+	})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown recipient, got %d", resp.StatusCode)
+	}
+	if got := drainMailbox(t, server.URL, sessionID, psk, "agent-2"); len(got) != 0 {
+		t.Fatalf("expected no partial delivery, got %d", len(got))
+	}
 }

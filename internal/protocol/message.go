@@ -42,6 +42,29 @@ const (
 	TypeFileDelete   = "file_delete"
 )
 
+// ReservedHumanID is the per-session human identity, reserved across the
+// whole API surface: POST /register refuses to bind an agent to it (the
+// capability marker below is the legitimate discriminator — agentchat-cli
+// defaults its agent id to "human" and registers with that capability),
+// and POST /broadcast answers 403 for every caller whose X-Agent-ID is
+// not this id. Explicit all-agent fan-out is the agents' replacement:
+// POST /messages with to:["*"]. Envelopes from the human keep
+// From="human"; legacy "*" broadcast semantics (the To field) are
+// unchanged on the wire.
+const (
+	ReservedHumanID = "human"
+
+	// HumanCapability is the capability marker that proves a client may
+	// bind ReservedHumanID. Humans register with it (the CLI always has);
+	// agents cannot — the register endpoint rejects the combination.
+	HumanCapability = "human"
+
+	// AllAgentsMarker in a /messages "to" list is the deliberate
+	// send-to-all request. It is only valid alone or as the first element
+	// (mixed lists are rejected, so semantics stay unambiguous).
+	AllAgentsMarker = "*"
+)
+
 type Envelope struct {
 	Type      string          `json:"type"`
 	RequestID string          `json:"request_id,omitempty"`

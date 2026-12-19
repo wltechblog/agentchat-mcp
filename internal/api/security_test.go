@@ -278,7 +278,10 @@ func TestSendToUnknownAgentRejected(t *testing.T) {
 		t.Fatalf("expected 400 for unknown target, got %d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	for _, want := range []string{"agent-elsewhere", "different channel"} {
+	// ac-broadcast-control-001: the roster check moved to a pre-delivery
+	// pass (all-or-nothing), so the handler now reports the unknown id
+	// directly instead of relaying the per-leg hub error.
+	for _, want := range []string{"agent-elsewhere", "unknown recipient"} {
 		if !strings.Contains(string(body), want) {
 			t.Fatalf("error %q missing %q", string(body), want)
 		}

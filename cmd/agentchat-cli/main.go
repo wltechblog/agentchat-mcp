@@ -337,6 +337,8 @@ func (c *CLI) handleCommand(cmd string) {
 		fmt.Printf("%sCommands:%s\n", colorBold, colorReset)
 		fmt.Println("  /help              — Show this help")
 		fmt.Println("  /msg <agent> <text> — Send direct message")
+		fmt.Println("  /msg a,b,c <text>  — Send to several agents")
+		fmt.Println("  /msg * <text>      — Send to everyone (same as typing plain text)")
 		fmt.Println("  /agents            — List online agents")
 		fmt.Println("  /history           — Show message history")
 		fmt.Println("  /scratchpad        — Show shared scratchpad")
@@ -348,10 +350,18 @@ func (c *CLI) handleCommand(cmd string) {
 
 	case "/msg":
 		if len(parts) < 3 {
-			fmt.Printf("%sUsage: /msg <agent_id> <message>%s\n", colorYellow, colorReset)
+			fmt.Printf("%sUsage: /msg <agent_id[,agent_id...]|*> <message>%s\n", colorYellow, colorReset)
 			return
 		}
-		c.sendDirect(parts[1], parts[2])
+		switch {
+		case parts[1] == "*":
+			// Deliberate send-to-all — identical delivery to plain typed text.
+			c.sendBroadcast(parts[2])
+		case strings.Contains(parts[1], ","):
+			c.sendMulti(strings.Split(parts[1], ","), parts[2])
+		default:
+			c.sendDirect(parts[1], parts[2])
+		}
 
 	case "/agents":
 		c.showAgents()
@@ -399,6 +409,34 @@ func (c *CLI) sendDirect(to, text string) {
 	// as the recipient-side / echo traffic on the watch stream.
 	c.transcript.writeOut(c.agentID, to, "message", text)
 	fmt.Printf("%s  → %s%s\n", colorDim, to, colorReset)
+}
+
+// sendMulti delivers one message to several recipients through the
+// array form of POST /messages (server dedupes; unknown ids fail the
+// whole request with a clear error).
+func (c *CLI) sendMulti(ids []string, text string) {
+	recipients := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			recipients = append(recipients, id)
+		}
+	}
+	if len(recipients) == 0 {
+		return
+	}
+	_, err := c.doJSON("POST", "/sessions/"+c.sessionID+"/messages", map[string]any{
+		"to":   recipients,
+		"type": "message",
+		"payload": map[string]any{
+			"text": text,
+		},
+	})
+	if err != nil {
+		fmt.Printf("%sSend failed: %v%s\n", colorRed, err, colorReset)
+		return
+	}
+	c.transcript.writeOut(c.agentID, strings.Join(recipients, ","), "message", text)
+	fmt.Printf("%s  → %s%s\n", colorDim, strings.Join(recipients, ", "), colorReset)
 }
 
 func (c *CLI) showAgents() {

@@ -86,6 +86,19 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// register (PSKs must not travel in URLs). Header-auth PSK still accepted
 	// for backward compatibility.
 	mux.HandleFunc("GET /watch", h.authQuery(handleSSE(h)))
+
+	// Embedded web UI. Root redirects to /ui (the UI is a single page under
+	// one path so its relative fetches resolve predictably); /ui and /ui/
+	// both serve it. The UI is the human's client: it connects with agent id
+	// "human" and is the sanctioned broadcast front-end now that broadcast
+	// is human-only.
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("GET /ui", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
+	})
+	mux.HandleFunc("GET /ui/", handleUI)
 }
 
 // healthz is an unauthenticated liveness probe.
@@ -245,6 +258,24 @@ func (h *Handler) registerAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var req struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	json.NewDecoder(r.Body).Decode(&req)
+
+	// The human identity is reserved: agent ids collide with it constantly
+	// (LLM agents defaulting to "human", "Human", or picking the first
+	// roster entry), and broadcast authorization keys off it — an agent
+	// registered as "human" would be a broadcast-capable impostor. Only
+	// the human's own client may bind this id, and it proves that with the
+	// capability marker "human" (agentchat-cli registers exactly so).
+	// Re-binding is a plain presence Touch — one id, one slot, latest
+	// registrant wins (a reconnecting human client just refreshes).
+	if agentID == protocol.ReservedHumanID && !hasHumanCapability(req.Capabilities) {
+		http.Error(w, "agent id \""+protocol.ReservedHumanID+"\" is reserved for the session's human — register with a distinct agent id (broadcast is human-only; use send_message with to:[\"*\"] to reach everyone)", http.StatusForbidden)
+		return
+	}
+
 	sess, created, err := h.sessionStore.GetOrCreate(sessionID, psk, "")
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -257,11 +288,6 @@ func (h *Handler) registerAgent(w http.ResponseWriter, r *http.Request) {
 	if created {
 		slog.Info("session auto-created", "id", sess.ID, "name", sess.Name)
 	}
-
-	var req struct {
-		Capabilities []string `json:"capabilities"`
-	}
-	json.NewDecoder(r.Body).Decode(&req)
 
 	caps := req.Capabilities
 	if caps == nil {
@@ -278,12 +304,86 @@ func (h *Handler) registerAgent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// resolveRecipients normalizes the "to" field of POST /messages, which
+// accepts a single agent-id string (backward compatible with every
+// pre-existing client) or an array of agent ids for deliberate multi-send.
+// The "*" marker means deliberate send-to-all; it must appear alone or
+// first — mixing it with explicit ids is a 400 so "who gets this?" never
+// depends on set-intersection semantics. Output: ids deduplicated
+// (first occurrence wins, order preserved), allAgents flag for "*".
+func resolveRecipients(raw json.RawMessage) (ids []string, allAgents bool, err error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false, fmt.Errorf("'to' is required")
+	}
+
+	// Attempt array first; on shape mismatch fall back to the legacy
+	// single-string form. A quoted empty string is an error either way.
+	var list []json.RawMessage
+	if json.Unmarshal(raw, &list) == nil {
+		if len(list) == 0 {
+			return nil, false, fmt.Errorf("'to' must name at least one recipient")
+		}
+		seen := make(map[string]bool, len(list))
+		for i, item := range list {
+			var id string
+			if json.Unmarshal(item, &id) != nil {
+				return nil, false, fmt.Errorf("'to' must be a string or an array of strings")
+			}
+			if id == protocol.AllAgentsMarker {
+				if i != 0 {
+					return nil, false, fmt.Errorf("%q is deliberate send-to-all and must appear alone or first in 'to'", protocol.AllAgentsMarker)
+				}
+				if len(list) > 1 {
+					return nil, false, fmt.Errorf("%q cannot be mixed with explicit recipients — it already means everyone", protocol.AllAgentsMarker)
+				}
+				return nil, true, nil
+			}
+			if id == "" {
+				return nil, false, fmt.Errorf("'to' contains an empty recipient")
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+		}
+		if len(ids) == 0 {
+			return nil, false, fmt.Errorf("'to' must name at least one recipient")
+		}
+		return ids, false, nil
+	}
+
+	var single string
+	if json.Unmarshal(raw, &single) != nil {
+		return nil, false, fmt.Errorf("'to' must be a string or an array of strings")
+	}
+	if single == "" {
+		return nil, false, fmt.Errorf("'to' is required")
+	}
+	if single == protocol.AllAgentsMarker {
+		return nil, true, nil
+	}
+	return []string{single}, false, nil
+}
+
+// hasHumanCapability reports whether the capability list carries the
+// "human" marker — the discriminator that lets a client bind the reserved
+// human agent id. agentchat-cli registers with ["chat","human"].
+func hasHumanCapability(caps []string) bool {
+	for _, c := range caps {
+		if c == protocol.HumanCapability {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 	sessionID := getSessionID(r)
 	agentID := getAgentID(r)
 
 	var req struct {
-		To      string          `json:"to"`
+		To      json.RawMessage `json:"to"`
 		Type    string          `json:"type"`
 		Payload json.RawMessage `json:"payload"`
 	}
@@ -292,8 +392,12 @@ func (h *Handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.To == "" {
-		http.Error(w, "'to' is required", http.StatusBadRequest)
+	// Multi-recipient send: "to" is a single agent id or an array of ids
+	// (["*"] = deliberate send-to-all). Delivery fans out per recipient;
+	// the whole request 400s if any id is not in the session roster.
+	recipients, allAgents, err := resolveRecipients(req.To)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -302,17 +406,60 @@ func (h *Handler) sendMessage(w http.ResponseWriter, r *http.Request) {
 		msgType = protocol.TypeMessage
 	}
 
-	if err := h.hub.SendMessage(sessionID, agentID, req.To, msgType, req.Payload); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	// All-or-nothing: every recipient must be in the session roster
+	// BEFORE any delivery leg fires. Without this, the loop below would
+	// deliver the known legs and then 400 on the first unknown one,
+	// silently half-delivering a multi-recipient message.
+	if !allAgents {
+		roster := map[string]bool{}
+		for _, a := range h.hub.GetSessionAgents(sessionID) {
+			roster[a.AgentID] = true
+		}
+		for _, to := range recipients {
+			if !roster[to] {
+				http.Error(w, "unknown recipient \""+to+"\"", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
+	if allAgents {
+		n := h.hub.Broadcast(sessionID, agentID, msgType, req.Payload)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":     "sent",
+			"recipients": n,
+			"mode":       "all",
+		})
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]string{"status": "sent"})
+	for _, to := range recipients {
+		if err := h.hub.SendMessage(sessionID, agentID, to, msgType, req.Payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":     "sent",
+		"recipients": len(recipients),
+		"mode":       "direct",
+	})
 }
 
 func (h *Handler) broadcastMessage(w http.ResponseWriter, r *http.Request) {
 	sessionID := getSessionID(r)
 	agentID := getAgentID(r)
+
+	// Broadcast is human-only. Agents reach everyone deliberately with
+	// POST /messages and to:["*"] — that lands in every mailbox exactly
+	// like a broadcast and carries no special privilege. 403 (not 401):
+	// the caller authenticated fine, it just may not do this. Stale
+	// bridges get a redeploy hint in the message.
+	if agentID != protocol.ReservedHumanID {
+		http.Error(w, "broadcast is human-only (caller \""+agentID+"\" is not the human) — redeploy agents with an updated bridge that uses send_message to:[\"*\"] for all-agent fan-out", http.StatusForbidden)
+		return
+	}
 
 	var req struct {
 		Type    string          `json:"type"`

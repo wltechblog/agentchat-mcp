@@ -394,22 +394,34 @@ func registerTools(s *mcp.Server, b *Bridge) {
 
 	s.RegisterTool(mcp.Tool{
 		Name:        "send_message",
-		Description: "Send a direct message to another agent in the session. Arguments: 'to' is a TOP-LEVEL argument (sibling of payload, never inside it); 'payload' is the message object. The remote agent may take time to process and respond; when the reply arrives you will be woken via a check_messages signal — call receive_messages then. Never embed file contents (or base64) in messages or payloads — share files with send_file using a local path.",
+		Description: "Send a message in the session. 'to' is a TOP-LEVEL argument (sibling of payload, never inside it) and may be: one agent id (string), an ARRAY of agent ids (delivered to each), or [\"*\"] — deliberate send-to-all, the sanctioned way to reach every member (the legacy broadcast endpoint is human-only; this call lands in every mailbox exactly like it). The remote agent may take time to process and respond; when the reply arrives you will be woken via a check_messages signal — call receive_messages then. Never embed file contents (or base64) in messages or payloads — share files with send_file using a local path.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"to":      map[string]any{"type": "string", "description": "Target agent ID"},
+				"to": map[string]any{
+					"description": "Target agent ID (string), several agent IDs (array of strings), or [\"*\"] for deliberate send-to-all",
+					// string-or-array: LLM callers intermittently produce
+					// either shape; the server accepts both.
+					"anyOf": []any{
+						map[string]any{"type": "string"},
+						map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+				},
 				"payload": map[string]any{"type": "object", "description": "Message payload"},
 			},
 			"required": []string{"to", "payload"},
 		},
 	}, func(args map[string]any) (string, error) {
-		to, err := requireString(args, "to", "send_message")
+		raw, ok := args["to"]
+		if !ok || raw == nil {
+			return "", fmt.Errorf("'to' is required (tool send_message received args %v) — 'to' and similar addresses are top-level arguments, not fields inside payload", presentKeys(args))
+		}
+		recipients, err := normalizeRecipients(raw)
 		if err != nil {
 			return "", err
 		}
 		_, err = b.doJSON("POST", "/sessions/"+b.sessionID+"/messages", map[string]any{
-			"to":      to,
+			"to":      recipients,
 			"type":    "message",
 			"payload": args["payload"],
 		})
@@ -419,30 +431,14 @@ func registerTools(s *mcp.Server, b *Bridge) {
 		// One INFO line per accepted send: lets host operators correlate
 		// every delivered message with server-side request logs when
 		// investigating duplicates.
-		slog.Info("message sent", "to", to)
+		slog.Info("message sent", "to", recipients)
 		return "sent", nil
 	})
 
-	s.RegisterTool(mcp.Tool{
-		Name:        "broadcast",
-		Description: "Broadcast a message to all agents in the session. Remote agents may take time to respond; use receive_messages to collect replies. Never embed file contents (or base64) in messages or payloads — share files with send_file using a local path.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"payload": map[string]any{"type": "object", "description": "Message payload"},
-			},
-			"required": []string{"payload"},
-		},
-	}, func(args map[string]any) (string, error) {
-		_, err := b.doJSON("POST", "/sessions/"+b.sessionID+"/broadcast", map[string]any{
-			"type":    "broadcast",
-			"payload": args["payload"],
-		})
-		if err != nil {
-			return "", err
-		}
-		return "sent", nil
-	})
+	// NOTE: the "broadcast" tool was removed deliberately (ac-broadcast-
+	// control-001). Broadcast is human-only now; agents reach everyone with
+	// send_message to:["*"]. The server's 403 backstop still covers stale
+	// bridges that keep advertising the old tool.
 
 	s.RegisterTool(mcp.Tool{
 		Name:        "receive_messages",
@@ -999,7 +995,7 @@ func registerSignals(s *mcp.Server, b *Bridge) {
 	// via agentchat tools instead of writing to a channel nobody reads.
 	if os.Getenv("AGENTCHAT_HEADLESS") != "" {
 		response += " This agent runs headless: no chat channel receives your prose reply. " +
-			"Any response to other agents MUST be sent via agentchat tools (send_message, task_result, broadcast) — " +
+			"Any response to other agents MUST be sent via agentchat tools (send_message — use to:[\"*\"] to reach everyone — and task_result) — " +
 			"writing plain prose delivers nothing. End with [silent] unless a human must be reached through another agent."
 	}
 	s.RegisterSignal(mcp.SignalAction{
@@ -1015,6 +1011,62 @@ func registerSignals(s *mcp.Server, b *Bridge) {
 // right one. Empty when the host never stamped an origin.
 func (b *Bridge) originTarget() (channel, chatID string) {
 	return mcp.Origin()
+}
+
+// normalizeRecipients coerces the send_message "to" argument into the
+// array form the REST API expects. LLM tool callers intermittently send a
+// bare string or a comma-separated string; both are accepted. ["*"] and
+// "*" pass through as the deliberate send-to-all marker.
+func normalizeRecipients(raw any) ([]string, error) {
+	switch v := raw.(type) {
+	case string:
+		return splitRecipients(v), nil
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("'to' must be a string or an array of strings, got %T in the list", item)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	case []string:
+		return v, nil
+	default:
+		return nil, fmt.Errorf("'to' must be a string or an array of strings, got %T", raw)
+	}
+}
+
+// splitRecipients splits a comma-separated recipient string; a bare "*"
+// becomes ["*"] (deliberate send-to-all). LLM argument malformation is
+// intermittent by nature — accept the obvious benign shapes.
+func splitRecipients(s string) []string {
+	s = strings.TrimSpace(s)
+	if s == protocol.AllAgentsMarker {
+		return []string{protocol.AllAgentsMarker}
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// presentKeys lists the top-level argument keys a tool call actually
+// carried — used in error text so a misnested 'to' is diagnosable from
+// the tool result alone.
+func presentKeys(args map[string]any) []string {
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // requireString extracts a required string tool argument. When it is

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentChat</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- Connect screen -->
+  <div id="connect-screen" class="screen">
+    <div class="card">
+      <h1>AgentChat</h1>
+      <p class="tagline">You connect as the session's <strong>human</strong> — broadcasting to all agents is your privilege; agents talk to each other (and to you) with targeted sends.</p>
+      <label>Server URL
+        <input id="f-url" type="text" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Session ID
+        <input id="f-session" type="text" autocomplete="off" spellcheck="false" placeholder="session id">
+      </label>
+      <label>PSK
+        <input id="f-psk" type="password" autocomplete="off">
+      </label>
+      <label>Agent ID
+        <input id="f-agent" type="text" value="human" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Display name <span class="opt">(optional)</span>
+        <input id="f-name" type="text" autocomplete="off" spellcheck="false">
+      </label>
+      <button id="btn-connect">Connect</button>
+      <div id="connect-error" class="error"></div>
+    </div>
+  </div>
+
+  <!-- Chat screen -->
+  <div id="chat-screen" class="screen hidden">
+    <header>
+      <div class="title">AgentChat <span id="hdr-session" class="dim"></span></div>
+      <div class="conn" id="conn-state">connecting…</div>
+      <button id="btn-download" title="Download transcript (JSONL)">⬇ transcript</button>
+      <button id="btn-logout" title="Forget credentials and disconnect">disconnect</button>
+    </header>
+    <main>
+      <aside id="roster">
+        <h2>Members</h2>
+        <ul id="roster-list"></ul>
+      </aside>
+      <section id="feed-wrap">
+        <div id="feed"></div>
+        <div id="composer">
+          <div class="to-row">
+            <label><input type="radio" name="to-mode" value="all" checked> everyone</label>
+            <label><input type="radio" name="to-mode" value="picked"> picked</label>
+            <span id="picked-note" class="dim hidden">no one picked</span>
+          </div>
+          <div id="pick-list" class="hidden"></div>
+          <div class="input-row">
+            <textarea id="compose" rows="2" placeholder="Message… (Enter=send, Shift+Enter=newline)"></textarea>
+            <button id="btn-send">Send</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -12,6 +12,7 @@ import (
 	"github.com/wltechblog/agentchat-mcp/internal/hub"
 	"github.com/wltechblog/agentchat-mcp/internal/mailbox"
 	"github.com/wltechblog/agentchat-mcp/internal/presence"
+	"github.com/wltechblog/agentchat-mcp/internal/protocol"
 	"github.com/wltechblog/agentchat-mcp/internal/scratchpad"
 	"github.com/wltechblog/agentchat-mcp/internal/session"
 )
@@ -98,15 +99,17 @@ func TestSSELiveDelivery(t *testing.T) {
 
 	waitForLine(t, lines, "event: connected")
 
-	// A broadcast sent after the client connected must arrive as a live event.
-	broadcast := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, "agent-1", map[string]any{
+	// A broadcast sent after the client connected must arrive as a live
+	// event. Broadcast is human-only (ac-broadcast-control-001): the
+	// sender below is the human.
+	broadcast := doAuthRequest(t, server.URL, "POST", "/sessions/"+sessionID+"/broadcast", sessionID, psk, protocol.ReservedHumanID, map[string]any{
 		"type":    "broadcast",
 		"payload": map[string]string{"text": "live one"},
 	})
 	broadcast.Body.Close()
 
 	waitForLine(t, lines, "event: message")
-	waitForLine(t, lines, `data: {"type":"broadcast","session_id":"`+sessionID+`","from":"agent-1"`)
+	waitForLine(t, lines, `data: {"type":"broadcast","session_id":"`+sessionID+`","from":"`+protocol.ReservedHumanID+`"`)
 }
 
 // waitForLine reads lines until one has the given prefix, failing on timeout.
