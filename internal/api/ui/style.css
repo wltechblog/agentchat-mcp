@@ -176,6 +176,11 @@ li.is-human .agent-id::after {
   margin: 6px 0;
 }
 .msg.sys.warn { color: var(--warn); font-style: normal; }
+.msg.sys.task { font-style: normal; }
+.msg.sys.task .task-type { color: var(--fg-dim); font-size: 11px; margin-right: 8px; }
+.msg.sys.task .from { color: var(--accent); font-weight: 600; font-size: 12px; }
+.msg.sys.task .task-id { color: var(--fg-dim); font-size: 11px; margin-left: 8px; }
+.msg.sys.task .body { color: var(--fg); font-size: 13px; margin-top: 4px; }
 .msg.self .from { color: var(--ok); }
 
 /* composer */

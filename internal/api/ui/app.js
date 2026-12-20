@@ -270,6 +270,19 @@
         t === "agent_left" ? "left" : "reconnected";
       n = el("div", "msg sys", "· " + who + " " + verb);
       loadRoster(); // presence changed
+    } else if (t === "task_status" || t === "task_result") {
+      // Task envelopes carry their content in the payload (task_id, status,
+      // detail/result) — render it like a message body, not just a label.
+      var p = env.payload || {};
+      n = el("div", "msg sys task");
+      n.appendChild(el("span", "meta", new Date(env.timestamp || Date.now()).toLocaleTimeString()));
+      n.appendChild(el("span", "task-type", t === "task_status" ? "task status" : "task result"));
+      n.appendChild(el("span", "from", env.from || "?"));
+      var tlabel = p.task_id ? String(p.task_id) : "";
+      if (t === "task_status" && p.status) tlabel += (tlabel ? " · " : "") + p.status;
+      if (tlabel) n.appendChild(el("span", "task-id", tlabel));
+      var txt = payloadText(p.detail || p.result || "");
+      if (txt) n.appendChild(el("div", "body", txt));
     } else {
       var label = t + (env.from ? " · " + env.from : "");
       n = el("div", "msg sys", "· " + label);
