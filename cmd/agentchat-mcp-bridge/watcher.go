@@ -22,8 +22,11 @@ import (
 // stale messages are skipped on reconnect.
 var lastSeq atomic.Int64
 
-// lastConnectSignal rate-limits the wake-up signal sent on every (re)connect.
-var lastConnectSignal atomic.Int64
+// sseResumeWindow bounds the jittered delay before a warranted resume
+// wake-up fires after a reconnect, so N bridges behind one shared proxy
+// restart don't all scan+signal at the same instant (same stampede concern
+// as the reconnect backoff jitter). Var so tests can shrink it.
+var sseResumeWindow = 2 * time.Second
 
 // pendingSignal holds metadata about the message(s) that triggered the last signal,
 // so we can include contextual info when the agent calls receive_messages.
@@ -55,11 +58,6 @@ const (
 	// Wake-up signal send retries use the same capped exponential backoff.
 	signalBaseBackoff = 500 * time.Millisecond
 	signalMaxBackoff  = 30 * time.Second
-
-	// Minimum gap between wake-up signals triggered by stream (re)connects,
-	// so a flapping stream can't spam picobot. Message-triggered signals are
-	// never rate-limited.
-	reconnectSignalMinGap = 10 * time.Second
 )
 
 // startWatcher runs the bridge's server-facing background loops.
@@ -250,7 +248,12 @@ func (b *Bridge) watchStream(ctx context.Context) error {
 		}
 	}
 
-	// Re-sync the stale-skip watermark before connecting.
+	// Re-sync the stale-skip watermark before connecting, but snapshot the
+	// pre-connect value first: everything in the server's persisted history
+	// above it was published while we were disconnected (e.g. during a
+	// proxy/server restart). That gap is exactly what the post-stream
+	// resume scan below checks for missed mail.
+	resumeFrom := lastSeq.Load()
 	b.initLastSeq(ctx)
 
 	// streamCtx is cancellable by the watchdog to force a reconnect.
@@ -285,13 +288,15 @@ func (b *Bridge) watchStream(ctx context.Context) error {
 
 	slog.Info("watcher: connected to SSE stream")
 
-	// Wake the agent only if mail actually queued while we were offline
-	// (rate-limited so a flapping stream doesn't spam the host).
-	if last := time.Unix(0, lastConnectSignal.Load()); time.Since(last) >= reconnectSignalMinGap {
-		if fired, err := b.maybeWakeOnConnect(); err == nil && fired {
-			lastConnectSignal.Store(time.Now().UnixNano())
-		}
-	}
+	// RECONNECT ≠ WAKE: the stream being (re)established is never a reason
+	// to signal on its own — a silent proxy/server restart must be
+	// invisible to the agent (ac-restart-silent-001). Missed mail is
+	// detected by the resume scan below against the persisted history
+	// watermark, so only mail that actually queued while we were offline
+	// wakes the agent. Message-triggered signals (live events) are never
+	// rate-limited; resume wakes are, so a flapping stream can't spam the
+	// host with scan-wake cycles.
+	go b.maybeWakeOnResume(ctx, resumeFrom)
 
 	lastRead := &atomic.Int64{}
 	lastRead.Store(time.Now().UnixNano())
@@ -396,43 +401,10 @@ func (b *Bridge) handleSSEEvent(sseEventType, data string) {
 		return
 	}
 
-	// Only signal on messages directed to us or broadcasts
-	switch env.Type {
-	case "message":
-		if env.To == "*" {
-			// Broadcast delivered as "message" type with To=*
-			if env.From == b.agentID {
-				return // our own broadcast, skip
-			}
-		} else if env.To != b.agentID {
-			return // not for us
-		}
-	case "broadcast":
-		if env.From == b.agentID {
-			return // our own broadcast, skip
-		}
-	case "task_assign", "task_status", "task_result", "file_share":
-		// These are message types we want to know about
-		if env.To != b.agentID {
-			return
-		}
-	case "file_upload", "file_download", "file_delete":
-		// Server file-ledger events are an audit trail, not wake-ups: a
-		// peer announcing a file still arrives as an explicit file_share
-		// message (the wake path). The ledger rides the watch stream and
-		// history for every member's transcript; waking the agent for
-		// every file operation would signal it about its own uploads.
-		return
-	case "scratchpad_update":
-		// Session-wide state changes worth waking the agent for — unless it
-		// made the change itself and already knows.
-		if env.From == b.agentID {
-			return
-		}
-	case "agent_joined", "agent_left":
-		// Interesting but not something we need to signal about
-		return
-	default:
+	// Only signal on messages that would actually wake us. The rules live
+	// in wakeWorthy, shared with the reconnect resume scan so live events
+	// and missed-window replays always agree.
+	if !wakeWorthy(env.Type, env.From, env.To, b.agentID) {
 		return
 	}
 
@@ -469,25 +441,134 @@ func (b *Bridge) handleSSEEvent(sseEventType, data string) {
 	b.requestSignal("message")
 }
 
-// maybeWakeOnConnect decides whether a reconnect warrants waking the
-// agent: peek the mailbox first. An unconditional wake-up would ask the
-// agent to check messages only to find an empty mailbox (a "why was I
-// woken?" turn). The peek is non-destructive — receive_messages still
-// delivers everything. Peek failure fails OPEN (wake anyway): missing a
-// real message is worse than an occasional empty wake-up.
-func (b *Bridge) maybeWakeOnConnect() (bool, error) {
+// maybeWakeOnResume decides whether a reconnect warrants waking the agent:
+// ONLY when mail actually arrived for us during the disconnected window
+// (wake-worthy envelopes above fromSeq in the server's persisted history,
+// or pending mailbox entries the history scan can't see). A silent
+// proxy/server restart with nothing pending must be invisible to the agent
+// — no turn, no signal (ac-restart-silent-001).
+//
+// The jittered delay spreads N bridges behind one restarted shared proxy so
+// they don't all scan+signal at the same instant ([w/2, w] via
+// backoffJitter). Both checks are pure reads; a failed check logs and stays
+// silent — never fail-open into an unsolicited wake (the old peek-fail-open
+// was the bug). The mailbox remains authoritative: anything already queued
+// is still delivered by the next receive_messages.
+func (b *Bridge) maybeWakeOnResume(ctx context.Context, fromSeq int64) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(backoffJitter(sseResumeWindow, sseResumeWindow)):
+	}
+
+	gap, err := b.missedInWindow(ctx, fromSeq)
+	if err != nil {
+		slog.Warn("watcher: resume gap check failed, not waking", "from_seq", fromSeq, "error", err)
+		return
+	}
+	wake := func(pending int) {
+		// Log the wake reason distinctly: reconnect ≠ wake,
+		// missed-message-resume = wake (ac-restart-silent-001).
+		slog.Info("watcher: missed-message resume, requesting check_messages signal",
+			"missed", gap, "pending", pending, "from_seq", fromSeq, "to_seq", lastSeq.Load())
+		pendingSignal.Store(&pendingSignalInfo{
+			TriggerType: "resume",
+			FromAgent:   "server",
+			Sequence:    fromSeq,
+		})
+		b.requestSignal("missed-message-resume")
+	}
+	if gap > 0 {
+		wake(0)
+		return
+	}
 	pending, err := b.peekMailbox()
 	if err != nil {
-		slog.Warn("watcher: mailbox peek failed, waking agent anyway", "error", err)
-		b.requestSignal("connected")
-		return true, nil
+		slog.Warn("watcher: resume mailbox peek failed, staying silent", "from_seq", fromSeq, "error", err)
+		return
 	}
 	if pending > 0 {
-		b.requestSignal("connected")
-		return true, nil
+		wake(pending)
+		return
 	}
-	slog.Info("watcher: mailbox empty after reconnect, skipping connect wake-up")
-	return false, nil
+	slog.Info("watcher: reconnect with nothing missed, staying silent",
+		"from_seq", fromSeq, "to_seq", lastSeq.Load())
+}
+
+// missedInWindow counts envelopes in the session history with a sequence
+// above fromSeq that would have woken us had they arrived live (same
+// relevance rules as the SSE stream, via wakeWorthy). The server keeps
+// history across restarts (persist Snapshot.History), so this covers
+// exactly the disconnect/restart window. Pure read: no mailbox drain, no
+// state change — receive_messages still delivers everything.
+func (b *Bridge) missedInWindow(ctx context.Context, fromSeq int64) (int, error) {
+	if fromSeq <= 0 {
+		// No reliable watermark (fresh start, or a server too old to
+		// sequence history): cannot prove the window is empty, and proving
+		// nothing is the only safe silent path.
+		return 0, fmt.Errorf("no reliable watermark (from_seq=%d)", fromSeq)
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET",
+		fmt.Sprintf("%s/sessions/%s/history", b.httpBase, b.sessionID), nil)
+	if err != nil {
+		return 0, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+b.psk)
+	req.Header.Set("X-Agent-ID", b.agentID)
+
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		rbody, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("server returned %d: %s", resp.StatusCode, string(rbody))
+	}
+
+	// The API returns a flat JSON array of envelopes (same shape
+	// initLastSeq decodes).
+	var hist []sseEnvelope
+	if err := json.NewDecoder(resp.Body).Decode(&hist); err != nil {
+		return 0, fmt.Errorf("decode history: %w", err)
+	}
+	n := 0
+	for _, env := range hist {
+		if env.Sequence > fromSeq && wakeWorthy(env.Type, env.From, env.To, b.agentID) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// wakeWorthy reports whether an envelope should wake the agent. Shared by
+// the live SSE path and the resume scan so both agree on what counts as
+// mail (ac-restart-silent-001).
+func wakeWorthy(envType, from, to, agentID string) bool {
+	switch envType {
+	case "message":
+		if to == "*" {
+			// Broadcast delivered as "message" type with To=*
+			return from != agentID // our own broadcast, skip
+		}
+		return to == agentID
+	case "broadcast":
+		return from != agentID // our own broadcast, skip
+	case "task_assign", "task_status", "task_result", "file_share":
+		// Message types we want to know about — addressed to us.
+		return to == agentID
+	case "scratchpad_update":
+		// Session-wide state changes worth waking the agent for — unless it
+		// made the change itself and already knows.
+		return from != agentID
+	default:
+		// file_upload/file_download/file_delete ledger events are an audit
+		// trail, never wake-ups: a peer announcing a file still arrives as
+		// an explicit file_share message (the wake path), and waking the
+		// agent for every file operation would signal it about its own
+		// uploads. agent_joined/agent_left are ambient (never wake-ups).
+		return false
+	}
 }
 
 // requestSignal asks the signal loop to deliver a check_messages signal.

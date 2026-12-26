@@ -114,30 +114,122 @@ func TestRequestSignalCoalesces(t *testing.T) {
 // TestSignalLoopRetriesUntilConnected: a signal send to a socket that isn't
 // up yet must keep retrying and deliver once the listener appears — a missed
 // wake-up is never final.
-// maybeWakeOnConnect exercises the connect-time wake-up decision: peek the
-// mailbox first; empty mailbox → no signal, pending mail → signal, peek
-// failure → wake anyway (fail open).
-func TestConnectWakeUpSkippedOnEmptyMailbox(t *testing.T) {
+// maybeWakeOnResume exercises the reconnect wake decision (ac-restart-silent-
+// 001): a silent restart with an empty window must wake nobody; wake-worthy
+// mail that queued during the gap signals exactly once; a failed check stays
+// silent (never fail-open into an unsolicited wake — that was the bug).
+func TestResumeScanSilentOnCleanReconnect(t *testing.T) {
+	var histHits, peekHits atomic.Int32
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sessions/s1/history", func(w http.ResponseWriter, r *http.Request) {
+		histHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{
+			{"type": "message", "from": "agent-b", "to": "a1", "sequence": 3},
+		})
+	})
 	mux.HandleFunc("GET /sessions/s1/mailbox/peek", func(w http.ResponseWriter, r *http.Request) {
+		peekHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"count": 0})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
+	defer func(orig time.Duration) { sseResumeWindow = orig }(sseResumeWindow)
+	sseResumeWindow = 0 // no jitter wait under test
+	lastSeq.Store(3)    // shared global; isolate this test
+
 	b := testBridge(srv)
-	fired, err := b.maybeWakeOnConnect()
-	if err != nil {
-		t.Fatalf("maybeWakeOnConnect: %v", err)
+	b.maybeWakeOnResume(context.Background(), 3) // watermark == newest seq
+
+	if hits := histHits.Load(); hits != 1 {
+		t.Fatalf("expected 1 resume history scan, got %d", hits)
 	}
-	if fired {
-		t.Fatal("expected NO wake-up on empty mailbox")
+	// Empty gap: the scan falls through to the mailbox peek (second read of
+	// the same resume flow) before concluding silence.
+	if hits := peekHits.Load(); hits != 1 {
+		t.Fatalf("empty gap must fall through to one mailbox peek, got %d", hits)
+	}
+	if len(b.signalCh) != 0 {
+		t.Fatal("clean reconnect with nothing missed must NOT signal")
 	}
 }
 
-func TestConnectWakeUpFiresWhenMailPending(t *testing.T) {
+func TestResumeScanWakesOnMissedWindow(t *testing.T) {
+	var peekHits atomic.Int32
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sessions/s1/history", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{
+			{"type": "message", "from": "agent-b", "to": "a1", "sequence": 4},
+			{"type": "agent_joined", "from": "x", "to": "*", "sequence": 5},
+			{"type": "file_upload", "from": "agent-b", "to": "*", "sequence": 6},
+			{"type": "task_assign", "from": "agent-b", "to": "a1", "sequence": 7},
+		})
+	})
+	mux.HandleFunc("GET /sessions/s1/mailbox/peek", func(w http.ResponseWriter, r *http.Request) {
+		peekHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"count": 0})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	defer func(orig time.Duration) { sseResumeWindow = orig }(sseResumeWindow)
+	sseResumeWindow = 0
+	lastSeq.Store(7)
+
+	b := testBridge(srv)
+	b.maybeWakeOnResume(context.Background(), 3) // 4 and 7 queued while offline
+
+	if len(b.signalCh) != 1 {
+		t.Fatal("wake-worthy mail above the watermark must signal exactly once")
+	}
+	<-b.signalCh
+	if hits := peekHits.Load(); hits != 0 {
+		t.Fatalf("history hit must answer the wake without a peek, got %d", hits)
+	}
+	if info := getPendingSignalInfo(); info == nil || info.TriggerType != "resume" {
+		t.Fatalf("expected resume pendingSignal metadata, got %+v", info)
+	}
+}
+
+func TestResumeScanSilentWhenCheckFails(t *testing.T) {
+	var peekHits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sessions/s1/history", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("GET /sessions/s1/mailbox/peek", func(w http.ResponseWriter, r *http.Request) {
+		peekHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"count": 5})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	defer func(orig time.Duration) { sseResumeWindow = orig }(sseResumeWindow)
+	sseResumeWindow = 0
+	lastSeq.Store(9)
+
+	b := testBridge(srv)
+	b.maybeWakeOnResume(context.Background(), 3)
+
+	if len(b.signalCh) != 0 {
+		t.Fatal("failed resume check must stay silent, never fail open")
+	}
+	if hits := peekHits.Load(); hits != 0 {
+		t.Fatalf("failed history scan must not fall through to peek, got %d", hits)
+	}
+}
+
+func TestResumeScanWakesOnPendingMailbox(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sessions/s1/history", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{}) // gap not visible in history
+	})
 	mux.HandleFunc("GET /sessions/s1/mailbox/peek", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"count": 2})
@@ -145,25 +237,107 @@ func TestConnectWakeUpFiresWhenMailPending(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
+	defer func(orig time.Duration) { sseResumeWindow = orig }(sseResumeWindow)
+	sseResumeWindow = 0
+	lastSeq.Store(4)
+
 	b := testBridge(srv)
-	fired, err := b.maybeWakeOnConnect()
-	if err != nil {
-		t.Fatalf("maybeWakeOnConnect: %v", err)
+	b.maybeWakeOnResume(context.Background(), 4)
+
+	if len(b.signalCh) != 1 {
+		t.Fatal("pending mailbox entries after a reconnect must wake the agent")
 	}
-	if !fired {
-		t.Fatal("expected wake-up when 2 messages pending")
+	<-b.signalCh
+	if info := getPendingSignalInfo(); info == nil || info.TriggerType != "resume" {
+		t.Fatalf("expected resume pendingSignal metadata, got %+v", info)
 	}
 }
 
-func TestConnectWakeUpFailsOpenOnPeekError(t *testing.T) {
-	// No peek route → 404 → error → must still wake.
-	srv := httptest.NewServer(http.NewServeMux())
+func TestResumeScanHonorsCancelAndWatermarkGuard(t *testing.T) {
+	var histHits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /sessions/s1/history", func(w http.ResponseWriter, r *http.Request) {
+		histHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]map[string]any{})
+	})
+	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
+	defer func(orig time.Duration) { sseResumeWindow = orig }(sseResumeWindow)
+	sseResumeWindow = 0
 	b := testBridge(srv)
-	fired, _ := b.maybeWakeOnConnect()
-	if !fired {
-		t.Fatal("peek failure must fail open (wake anyway)")
+
+	// Cancelled context: the scan is abandoned before any request.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b.maybeWakeOnResume(ctx, 3)
+	if hits := histHits.Load(); hits != 0 {
+		t.Fatalf("cancelled resume must not scan, got %d scans", hits)
+	}
+
+	// No reliable watermark (from_seq=0, e.g. fresh start): refuse to
+	// prove silence — no scan, no signal.
+	b.maybeWakeOnResume(context.Background(), 0)
+	if hits := histHits.Load(); hits != 0 {
+		t.Fatalf("watermark guard must skip the scan, got %d scans", hits)
+	}
+	if len(b.signalCh) != 0 {
+		t.Fatal("unprovable window must stay silent")
+	}
+}
+
+// TestWakeWorthyMatrix pins the shared wake-relevance rules that both the
+// live SSE stream and the resume scan consult (wakeWorthy), plus the stale
+// replay skip that keeps a reconnecting bridge from re-waking on history.
+func TestWakeWorthyMatrix(t *testing.T) {
+	const me = "a1"
+	cases := []struct {
+		envType, from, to string
+		want              bool
+		why               string
+	}{
+		{"message", "agent-b", "a1", true, "direct message"},
+		// Parity note: legacy handleSSEEvent wakes on ANY message addressed
+		// to us — including self-directed ones (a1→a1). The resume scan must
+		// agree with the live path, so this pins the existing behavior.
+		{"message", "a1", "a1", true, "self-directed message (legacy parity)"},
+		{"message", "agent-b", "*", true, "broadcast as message To=*"},
+		{"message", "a1", "*", false, "own broadcast"},
+		{"broadcast", "agent-b", "*", true, "explicit broadcast"},
+		{"broadcast", "a1", "*", false, "own explicit broadcast"},
+		{"task_assign", "agent-b", "a1", true, "task assignment"},
+		{"task_assign", "agent-b", "other", false, "task for someone else"},
+		{"task_status", "agent-b", "a1", true, "task status for us"},
+		{"task_result", "agent-b", "a1", true, "task result for us"},
+		{"file_share", "agent-b", "a1", true, "peer file announcement"},
+		{"scratchpad_update", "agent-b", "*", true, "peer scratchpad change"},
+		{"scratchpad_update", "a1", "*", false, "own scratchpad change"},
+		{"file_upload", "agent-b", "*", false, "ledger event is audit trail"},
+		{"file_download", "agent-b", "*", false, "ledger event is audit trail"},
+		{"file_delete", "agent-b", "*", false, "ledger event is audit trail"},
+		{"agent_joined", "x", "*", false, "ambient presence"},
+		{"agent_left", "x", "*", false, "ambient presence"},
+		{"mystery_type", "agent-b", "a1", false, "unknown types never wake"},
+	}
+	for _, c := range cases {
+		if got := wakeWorthy(c.envType, c.from, c.to, me); got != c.want {
+			t.Errorf("wakeWorthy(%s,%s,%s) = %v, want %v (%s)",
+				c.envType, c.from, c.to, got, c.want, c.why)
+		}
+	}
+}
+
+// TestResumeScanJitterBounded: the resume delay rides backoffJitter, so N
+// bridges behind one restarted shared proxy don't all scan+signal at the
+// same instant ([w/2, w], same stampede concern as the reconnect backoff).
+func TestResumeScanJitterBounded(t *testing.T) {
+	w := 2 * time.Second
+	for i := 0; i < 1000; i++ {
+		d := backoffJitter(w, w)
+		if d < w/2 || d > w {
+			t.Fatalf("resume jitter out of [w/2, w]: %v", d)
+		}
 	}
 }
 
